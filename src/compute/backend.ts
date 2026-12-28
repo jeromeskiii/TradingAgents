@@ -61,15 +61,13 @@ class BloodWorker {
       );
     }
     this.child = spawn(bin, ["--serve"], { stdio: ["pipe", "pipe", "pipe"] });
-    // Do not keep Node/Bun alive once the CLI finishes.
-    this.child.unref();
-    for (const stream of [this.child.stdin, this.child.stdout, this.child.stderr]) {
-      (stream as { unref?: () => void }).unref?.();
-    }
+    // Keep the event loop alive only while a request is in flight.
+    this.setActive(false);
 
     const rl = createInterface({ input: this.child.stdout });
     rl.on("line", (line) => {
       const next = this.queue.shift();
+      if (this.queue.length === 0) this.setActive(false);
       next?.resolve(line);
     });
     this.child.on("exit", (code, signal) => {
@@ -81,6 +79,18 @@ class BloodWorker {
       this.dead = err;
       while (this.queue.length) this.queue.shift()?.reject(err);
     });
+  }
+
+  private setActive(active: boolean): void {
+    if (active) {
+      this.child.ref();
+      (this.child.stdout as { ref?: () => void }).ref?.();
+    } else {
+      this.child.unref();
+      for (const stream of [this.child.stdin, this.child.stdout, this.child.stderr]) {
+        (stream as { unref?: () => void }).unref?.();
+      }
+    }
   }
 
   request<T>(command: BloodCommand, payload: unknown): Promise<Reply<T>> {
@@ -96,6 +106,7 @@ class BloodWorker {
         },
         reject,
       });
+      this.setActive(true);
       this.child.stdin.write(`${command}\t${JSON.stringify(payload)}\n`);
     });
   }
