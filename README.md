@@ -94,6 +94,14 @@ Shift+Tab switches to plan mode, where the agent proposes a research plan first.
   <img src="assets/taxonomy.svg" alt="What TradingAgents can call on: the main agent's tools, its data and compute tools, its agents and its skills" width="100%">
 </p>
 
+## Native compute engine
+
+This fork adds an optional native Blood compute engine in `blood-compute/`. It is off by default.
+`TA_COMPUTE=blood` runs risk, correlation, portfolio, valuation, screening, indicators, optimization and
+expression evaluation through `blood-compute/bin/ta-compute`. TypeScript stays the default. Build the binary
+with Blood 0.0.25, then see [Configuration](docs/configuration.md#native-compute-engine). Official installer
+and npm packages still use TypeScript.
+
 ## Agents and skills
 
 The main agent plans the research, reads what the question needs with its data tools, and works the numbers
@@ -122,7 +130,7 @@ You can add your own agents and skills as Markdown files ([docs/usage.md](docs/u
 - [Install](docs/install.md): the installer, npm, release files and updates.
 - [Usage](docs/usage.md): the terminal, one-off questions, sessions, agents and skills, sources, sync and limits.
 - [Models](docs/models.md): providers, keys, reasoning and OpenAI-compatible servers.
-- [Configuration](docs/configuration.md): files and environment variables.
+- [Configuration](docs/configuration.md): files, environment variables, and the optional Blood compute engine.
 
 To report an issue or open a pull request, see [CONTRIBUTING.md](CONTRIBUTING.md); to report a security problem, [SECURITY.md](SECURITY.md).
 
