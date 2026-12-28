@@ -54,3 +54,5 @@ jobs:
         run: blood build -o bin/ta-compute
       - name: The Blood compute engine matches TypeScript
         run: ./node_modules/.bin/bun blood-compute/parity.ts
+      - name: BloodWorker completes requests and exits cleanly under Node
+        run: TA_COMPUTE=blood node blood-compute/node-smoke.mjs
