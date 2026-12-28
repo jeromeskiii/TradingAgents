@@ -5,6 +5,7 @@
 ### New
 
 - Updates: **Update automatically**, in the update prompt, installs new releases in the background.
+- Compute: `TA_COMPUTE=blood` runs risk, correlation, portfolio, valuation, screening, indicators, optimization and expressions through the native Blood engine. TypeScript stays the default.
 
 ### Fixed
 
