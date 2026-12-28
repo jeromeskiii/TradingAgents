@@ -57,7 +57,7 @@ class BloodWorker {
   constructor(bin: string) {
     if (!existsSync(bin)) {
       throw new Error(
-        `TA_COMPUTE=blood binary not found at ${bin} (run: cd blood-compute && blood build --release ta.compute.main -o bin/ta-compute)`,
+        `TA_COMPUTE=blood binary not found at ${bin} (run: cd blood-compute && blood build -o bin/ta-compute)`,
       );
     }
     this.child = spawn(bin, ["--serve"], { stdio: ["pipe", "pipe", "pipe"] });
