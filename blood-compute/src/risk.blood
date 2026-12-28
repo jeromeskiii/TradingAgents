@@ -1,0 +1,425 @@
+/// Return and risk figures of a dated price series, and of an asset against a benchmark.
+/// Ported from src/compute/risk.ts.
+namespace ta.compute
+
+/// A dated series of closes, oldest first, and the sessions in its year.
+@derive(std.Json)
+pub struct PriceSeries {
+    pub label: str
+    pub dates: Vec<str>
+    pub values: Vec<Option<f64>>
+    @std.Json(rename: "perYear")
+    pub per_year: u64
+}
+
+/// Returns needed: volatility, Sharpe and Sortino, VaR, expected shortfall without a caveat, beta.
+pub const LEAST_VOLATILITY: u64 = 20
+pub const LEAST_VAR: u64 = 100
+pub const LEAST_SHORTFALL: u64 = 250
+pub const LEAST_BETA: u64 = 60
+
+/// Calendar days a window must span for its return to be annualized.
+priv const ANNUALIZED_DAYS: i64 = 90
+/// A daily fall this deep in adjusted closes is more likely an unadjusted split than a move.
+priv const SPLIT_LIKE: f64 = -0.45
+
+@derive(std.Json)
+pub struct WindowReturn {
+    pub window: str
+    pub from: str
+    pub return_pct: f64
+}
+
+@derive(std.Json)
+pub struct MaxDrawdown {
+    pub depth_pct: f64
+    pub peak: str
+    pub trough: str
+    pub recovered: Option<str>
+}
+
+@derive(std.Json)
+pub struct DayMove {
+    pub date: str
+    pub return_pct: f64
+}
+
+@derive(std.Json)
+pub struct Risk {
+    pub label: str
+    pub from: str
+    pub to: str
+    pub last_close: f64
+    pub returns: u64
+    pub windows: Vec<WindowReturn>
+    pub total_return_pct: f64
+    pub annualized_return_pct: Option<f64>
+    pub volatility_pct: Option<f64>
+    pub volatility_20d_pct: Option<f64>
+    pub max_drawdown: Option<MaxDrawdown>
+    pub var_95_1d_pct: Option<f64>
+    pub shortfall_95_1d_pct: Option<f64>
+    pub best_day: Option<DayMove>
+    pub worst_day: Option<DayMove>
+    pub sharpe: Option<f64>
+    pub sortino: Option<f64>
+    pub calmar: Option<f64>
+    pub notes: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Excess {
+    pub window: str
+    pub from: str
+    pub asset_pct: f64
+    pub benchmark_pct: f64
+    pub excess_pct: f64
+}
+
+@derive(std.Json)
+pub struct Relative {
+    pub asset: str
+    pub benchmark: str
+    pub from: str
+    pub to: str
+    pub returns: u64
+    pub beta: f64
+    pub beta_se: f64
+    pub correlation: f64
+    pub r_squared: f64
+    pub alpha_pct: f64
+    pub tracking_error_pct: f64
+    pub information_ratio: Option<f64>
+    pub excess: Vec<Excess>
+    pub notes: Vec<str>
+}
+
+pub fn mean(values: [f64]) -> f64 {
+    let total: f64 = 0.0
+    for value in values { total += value }
+    total / values.len().to_f64()
+}
+
+pub fn deviation(values: [f64]) -> f64 {
+    let m: f64 = mean(values)
+    let total: f64 = 0.0
+    for value in values {
+        let d: f64 = value - m
+        total += d * d
+    }
+    (total / (values.len() - 1).to_f64()).sqrt()
+}
+
+priv struct Deepest {
+    depth: f64
+    peak: u64
+    trough: u64
+}
+
+priv fn drawdown(dates: [str], closes: [f64]) -> Option<Deepest> {
+    let peak: u64 = 0
+    let worst_depth: f64 = 0.0
+    let worst_peak: u64 = 0
+    let worst_trough: u64 = 0
+    for i in 0..closes.len() {
+        if closes[i] > closes[peak] { peak = i }
+        let depth: f64 = closes[i] / closes[peak] - 1.0
+        if depth < worst_depth {
+            worst_depth = depth
+            worst_peak = peak
+            worst_trough = i
+        }
+    }
+    if worst_depth >= 0.0 { return .None }
+    .Some(Deepest { depth: worst_depth, peak: worst_peak, trough: worst_trough })
+}
+
+/// The last date on or before `start`; none when the series starts after it.
+priv fn base_index(dates: [str], start: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..dates.len() {
+        let at: u64 = dates.len() - 1 - i
+        if dates[at] <= start {
+            found = .Some(at)
+            break
+        }
+    }
+    found
+}
+
+priv fn window_returns(dates: [str], closes: [f64]) -> Vec<WindowReturn> {
+    let out: Vec<WindowReturn> = []
+    if dates.len() == 0 { return out }
+    let last: f64 = closes[closes.len() - 1]
+    let to: str = dates[dates.len() - 1]
+    for (window, start) in window_starts(to) {
+        if base_index(dates, start) is .Some(at) {
+            out.push(WindowReturn {
+                window: window.clone(),
+                from: dates[at].clone(),
+                return_pct: round((last / closes[at] - 1.0) * 100.0, 2),
+            })
+        }
+    }
+    out
+}
+
+/// Return and risk figures of one dated price series.
+pub fn risk_of(series: PriceSeries, risk_free_pct: f64) -> Risk fails { Error } {
+    let input = Series {
+        label: series.label.clone(),
+        dates: .Some(series.dates.clone()),
+        values: series.values.clone(),
+    }
+    let aligned: Aligned = align([input])?
+    let closes: Vec<f64> = aligned.columns[0]
+    let dates: Vec<str> = aligned.dates ?? []
+    if closes.len() < 2 {
+        fail Error { message: "${series.label} has ${closes.len()} closes; returns need at least 2" }
+    }
+    for close in closes {
+        if close <= 0.0 {
+            fail Error { message: "${series.label} has a close at or below zero, so its returns are not defined" }
+        }
+    }
+    let notes: Vec<str> = []
+    let daily: Vec<f64> = simple_returns(closes)
+    let n: u64 = daily.len()
+    let first: f64 = closes[0]
+    let last: f64 = closes[closes.len() - 1]
+    let from: str = dates[0].clone()
+    let to: str = dates[dates.len() - 1].clone()
+    let span: i64 = days_between(from, to)
+    let total: f64 = last / first - 1.0
+    let per_year: f64 = series.per_year.to_f64()
+
+    let windows: Vec<WindowReturn> = window_returns(dates, closes)
+    let volatility: Option<f64> = if n >= LEAST_VOLATILITY {
+        .Some(deviation(daily) * per_year.sqrt())
+    } else {
+        .None
+    }
+    let recent_len: u64 = std.num.min(n, 20)
+    let recent: Vec<f64> = daily.slice(n - recent_len, n)
+    let volatility20: Option<f64> = if recent.len() >= LEAST_VOLATILITY {
+        .Some(deviation(recent) * per_year.sqrt())
+    } else {
+        .None
+    }
+    if volatility is .None {
+        notes.push("volatility, Sharpe and Sortino need at least 20 daily returns; there are $n")
+    }
+
+    // Historical one-day VaR at 95%: the loss at the k-th worst return, k = ceil(5% of n).
+    let sorted: Vec<f64> = daily.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let k_f: f64 = 0.05 * n.to_f64()
+    let k_u: u64 = k_f.ceil().to_u64()
+    let k: u64 = std.num.max(1, std.num.min(k_u, n))
+    let tail: Vec<f64> = sorted.slice(0, k)
+    let value_at_risk: Option<f64> = if n >= LEAST_VAR { .Some(-sorted[k - 1]) } else { .None }
+    let shortfall: Option<f64> = if n >= LEAST_VAR { .Some(-mean(tail)) } else { .None }
+    if n < LEAST_VAR {
+        notes.push("VaR and expected shortfall need at least 100 daily returns; there are $n")
+    } else if n < LEAST_SHORTFALL {
+        notes.push("expected shortfall rests on $k worst days only")
+    }
+
+    let rf_daily: f64 = risk_free_pct / 100.0 / per_year
+    let excess_daily: Vec<f64> = []
+    for r in daily { excess_daily.push(r - rf_daily) }
+    let mean_excess: f64 = mean(excess_daily)
+    let sharpe: Option<f64> = if volatility is .Some(vol) && vol > 0.0 {
+        .Some((mean_excess * per_year) / vol)
+    } else {
+        .None
+    }
+    let shortfalls: Vec<f64> = []
+    for r in daily {
+        let d: f64 = std.num.min(0.0, r - rf_daily)
+        shortfalls.push(d * d)
+    }
+    let downside: f64 = (mean(shortfalls) * per_year).sqrt()
+    let sortino: Option<f64> = if volatility is .Some(_) && downside > 0.0 {
+        .Some((mean_excess * per_year) / downside)
+    } else {
+        .None
+    }
+    let annualized: Option<f64> = if span >= ANNUALIZED_DAYS {
+        let factor: f64 = 1.0 + total
+        if factor > 0.0 {
+            .Some(factor.pow(365.0 / span.to_f64()) - 1.0)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let deepest: Option<Deepest> = drawdown(dates, closes)
+    let calmar: Option<f64> = if annualized is .Some(ann) && deepest is .Some(dd) {
+        .Some(ann / -dd.depth)
+    } else {
+        .None
+    }
+
+    let mut_best: u64 = 0
+    let mut_worst: u64 = 0
+    for i in 0..n {
+        if daily[i] > daily[mut_best] { mut_best = i }
+        if daily[i] < daily[mut_worst] { mut_worst = i }
+        if daily[i] <= SPLIT_LIKE {
+            let pct_text: str = fixed(daily[i] * 100.0, 1)
+            notes.push("the $pct_text% move on ${dates[i + 1]} looks like an unadjusted split or a data error; check it before relying on these figures")
+        }
+    }
+
+    let max_drawdown: Option<MaxDrawdown> = if deepest is .Some(dd) {
+        let level: f64 = closes[dd.peak]
+        let recovered: Option<str> = {
+            let found: Option<str> = .None
+            for i in dd.trough + 1..closes.len() {
+                if closes[i] >= level {
+                    found = .Some(dates[i].clone())
+                    break
+                }
+            }
+            found
+        }
+        .Some(MaxDrawdown {
+            depth_pct: round(dd.depth * 100.0, 2),
+            peak: dates[dd.peak].clone(),
+            trough: dates[dd.trough].clone(),
+            recovered,
+        })
+    } else {
+        .None
+    }
+
+    let best_day: Option<DayMove> = if daily[mut_best] > 0.0 {
+        .Some(DayMove { date: dates[mut_best + 1].clone(), return_pct: round(daily[mut_best] * 100.0, 2) })
+    } else {
+        .None
+    }
+    let worst_day: Option<DayMove> = if daily[mut_worst] < 0.0 {
+        .Some(DayMove { date: dates[mut_worst + 1].clone(), return_pct: round(daily[mut_worst] * 100.0, 2) })
+    } else {
+        .None
+    }
+
+    Risk {
+        label: series.label.clone(),
+        from,
+        to,
+        last_close: last,
+        returns: n,
+        windows,
+        total_return_pct: round(total * 100.0, 2),
+        annualized_return_pct: annualized.map { move v => round(v * 100.0, 2) },
+        volatility_pct: volatility.map { move v => round(v * 100.0, 2) },
+        volatility_20d_pct: volatility20.map { move v => round(v * 100.0, 2) },
+        max_drawdown,
+        var_95_1d_pct: value_at_risk.map { move v => round(v * 100.0, 2) },
+        shortfall_95_1d_pct: shortfall.map { move v => round(v * 100.0, 2) },
+        best_day,
+        worst_day,
+        sharpe: sharpe.map { move v => round(v, 3) },
+        sortino: sortino.map { move v => round(v, 3) },
+        calmar: calmar.map { move v => round(v, 3) },
+        notes,
+    }
+}
+
+/// The asset against the benchmark on the dates both have; `per_year` is the shared calendar's.
+pub fn relative_of(asset: PriceSeries, benchmark: PriceSeries, risk_free_pct: f64) -> Relative fails { Error } {
+    let a_in = Series { label: asset.label.clone(), dates: .Some(asset.dates.clone()), values: asset.values.clone() }
+    let b_in = Series { label: benchmark.label.clone(), dates: .Some(benchmark.dates.clone()), values: benchmark.values.clone() }
+    let aligned: Aligned = align([a_in, b_in])?
+    let a: Vec<f64> = aligned.columns[0]
+    let b: Vec<f64> = aligned.columns[1]
+    let dates: Vec<str> = aligned.dates ?? []
+    for close in a {
+        if close <= 0.0 { fail Error { message: "a close at or below zero leaves returns undefined" } }
+    }
+    for close in b {
+        if close <= 0.0 { fail Error { message: "a close at or below zero leaves returns undefined" } }
+    }
+    let ra: Vec<f64> = simple_returns(a)
+    let rb: Vec<f64> = simple_returns(b)
+    let n: u64 = ra.len()
+    if n < LEAST_BETA {
+        fail Error { message: "${asset.label} and ${benchmark.label} share $n daily returns; beta needs at least 60 (a longer period)" }
+    }
+    let per_year_u: u64 = std.num.min(asset.per_year, benchmark.per_year)
+    let per_year: f64 = per_year_u.to_f64()
+    let notes: Vec<str> = []
+    if asset.per_year != benchmark.per_year {
+        notes.push("aligned on the $per_year_u-session calendar both trade on; a return across a gap spans several days")
+    }
+    let ma: f64 = mean(ra)
+    let mb: f64 = mean(rb)
+    let cov: f64 = 0.0
+    let vb: f64 = 0.0
+    let va: f64 = 0.0
+    for i in 0..n {
+        let dx: f64 = ra[i] - ma
+        let dy: f64 = rb[i] - mb
+        cov += dx * dy
+        vb += dy * dy
+        va += dx * dx
+    }
+    if vb == 0.0 {
+        fail Error { message: "${benchmark.label} does not move over these dates" }
+    }
+    let beta: f64 = cov / vb
+    let residual_sum: f64 = 0.0
+    for i in 0..n {
+        let e: f64 = ra[i] - ma - beta * (rb[i] - mb)
+        residual_sum += e * e
+    }
+    let se: f64 = (residual_sum / (n - 2).to_f64() / vb).sqrt()
+    let correlation: f64 = if va == 0.0 { 0.0 } else { cov / (va * vb).sqrt() }
+    let rf: f64 = risk_free_pct / 100.0 / per_year
+    let alpha: f64 = (ma - rf - beta * (mb - rf)) * per_year
+    let active: Vec<f64> = []
+    for i in 0..n { active.push(ra[i] - rb[i]) }
+    let tracking_error: f64 = deviation(active) * per_year.sqrt()
+    let excess: Vec<Excess> = []
+    let last_date: str = dates[dates.len() - 1].clone()
+    for (window, start) in window_starts(last_date) {
+        if base_index(dates, start) is .Some(at) {
+            let asset_return: f64 = a[a.len() - 1] / a[at] - 1.0
+            let benchmark_return: f64 = b[b.len() - 1] / b[at] - 1.0
+            excess.push(Excess {
+                window: window.clone(),
+                from: dates[at].clone(),
+                asset_pct: round(asset_return * 100.0, 2),
+                benchmark_pct: round(benchmark_return * 100.0, 2),
+                excess_pct: round((asset_return - benchmark_return) * 100.0, 2),
+            })
+        }
+    }
+    if risk_free_pct == 0.0 {
+        notes.push("with a risk-free rate of 0, alpha is the return in excess of what beta explains, not Jensen's alpha against cash")
+    }
+    let information_ratio: Option<f64> = if tracking_error > 0.0 {
+        .Some(round((mean(active) * per_year) / tracking_error, 3))
+    } else {
+        .None
+    }
+    Relative {
+        asset: asset.label.clone(),
+        benchmark: benchmark.label.clone(),
+        from: dates[0].clone(),
+        to: last_date,
+        returns: n,
+        beta: round(beta, 4),
+        beta_se: round(se, 4),
+        correlation: round(correlation, 4),
+        r_squared: round(correlation * correlation, 4),
+        alpha_pct: round(alpha * 100.0, 2),
+        tracking_error_pct: round(tracking_error * 100.0, 2),
+        information_ratio,
+        excess,
+        notes,
+    }
+}

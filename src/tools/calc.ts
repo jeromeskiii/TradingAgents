@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /** Arithmetic over figures and series, given or referenced, so the model never computes in its head. */
 import { z } from "zod";
-import { evaluate, type Value } from "../compute/expression.js";
+import { evaluate } from "../compute/backend.js";
+import type { Value } from "../compute/expression.js";
 import { referenceTo } from "./references.js";
 import { defineTool, refable, ToolRefusalError } from "./tool.js";
 import { displayNumber } from "./tool-text.js";
@@ -37,7 +38,7 @@ export function calcTool() {
     }),
     label: ({ expression }) => expression,
     async run({ expression, values }) {
-      const result = evaluate(expression, values as Record<string, Value>);
+      const result = await evaluate(expression, values as Record<string, Value>);
       if ("error" in result) throw new ToolRefusalError(`calc: ${result.error}`);
       // The value is kept exact for later calculations; the text leaves out binary rounding noise.
       const { value } = result;

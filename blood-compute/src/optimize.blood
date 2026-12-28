@@ -1,0 +1,647 @@
+/// Long-only portfolio optimization: min_variance, max_sharpe, risk_parity, and efficient frontier.
+/// Ported from src/compute/optimize.ts.
+namespace ta.compute
+
+priv const OPT_ACTIVE_SET_ITERS: u64 = 1000
+priv const OPT_RISK_PARITY_SWEEPS: u64 = 10000
+priv const OPT_TOLERANCE: f64 = 1e-13
+priv const OPT_SEARCH_STEPS: u64 = 60
+priv const OPT_END_TOLERANCE: f64 = 1e-10
+priv const OPT_SHARE_TOLERANCE: f64 = 1e-8
+
+@derive(std.Json)
+pub struct OptimizeRequest {
+    pub series: Vec<PriceSeries>
+    pub method: str
+    @std.Json(rename: "maxWeight")
+    pub max_weight: Option<f64> = .None
+    @std.Json(rename: "riskFreePct")
+    pub risk_free_pct: f64 = 0.0
+    @std.Json(rename: "frontierPoints")
+    pub frontier_points: u64 = 0
+}
+
+@derive(std.Json)
+pub struct WeightEntry {
+    pub label: str
+    pub weight: f64
+    pub risk_share_pct: Option<f64>
+}
+
+@derive(std.Json)
+pub struct OptPoint {
+    pub weights: Vec<WeightEntry>
+    pub return_pct: f64
+    pub volatility_pct: f64
+    pub sharpe: Option<f64>
+}
+
+@derive(std.Json)
+pub struct Optimization {
+    pub method: str
+    pub from: str
+    pub to: str
+    pub returns: u64
+    pub sessions_per_year: u64
+    pub shrinkage: f64
+    pub max_weight: Option<f64>
+    pub portfolio: OptPoint
+    pub frontier: Vec<OptPoint>
+    pub notes: Vec<str>
+}
+
+pub struct LedoitWolfResult {
+    pub sigma: Vec<Vec<f64>>
+    pub shrinkage: f64
+}
+
+priv struct Solved {
+    priv lambda: f64
+    priv weights: Vec<f64>
+    priv ret: f64
+}
+
+priv struct FrontierEnds {
+    priv first: Solved
+    priv last: Solved
+}
+
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum
+}
+
+priv fn quadratic(sigma: [Vec<f64>], w: [f64]) -> f64 {
+    dot(w, times(sigma, w))
+}
+
+priv fn f64_cmp(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Ledoit-Wolf shrinkage of the sample covariance toward a multiple of the identity (2004).
+pub fn ledoit_wolf(columns: [Vec<f64>]) -> LedoitWolfResult {
+    let p: u64 = columns.len()
+    let n: u64 = if p > 0 { columns[0].len() } else { 0 }
+    let nf: f64 = n.to_f64()
+    let pf: f64 = p.to_f64()
+    let centred: Vec<Vec<f64>> = []
+    for i in 0..p {
+        let m: f64 = mean(columns[i])
+        let col: Vec<f64> = []
+        for x in columns[i] { col.push(x - m) }
+        centred.push(col)
+    }
+    let sample_cov: Vec<Vec<f64>> = covariance(centred.clone())
+    let s: Vec<Vec<f64>> = []
+    let trace: f64 = 0.0
+    for i in 0..p {
+        let row: Vec<f64> = []
+        for j in 0..p {
+            let v: f64 = (sample_cov[i][j] * (n - 1).to_f64()) / nf
+            row.push(v)
+            if i == j { trace += v }
+        }
+        s.push(row)
+    }
+    let m: f64 = trace / pf
+    let d2: f64 = 0.0
+    for i in 0..p {
+        for j in 0..p {
+            let target: f64 = if i == j { m } else { 0.0 }
+            let diff: f64 = s[i][j] - target
+            d2 += diff * diff
+        }
+    }
+    d2 /= pf
+    let b2_sum: f64 = 0.0
+    for k in 0..n {
+        for i in 0..p {
+            for j in 0..p {
+                let outer: f64 = centred[i][k] * centred[j][k]
+                let diff: f64 = outer - s[i][j]
+                b2_sum += diff * diff
+            }
+        }
+    }
+    let b2: f64 = std.num.min(d2, b2_sum / (nf * nf * pf))
+    let shrinkage: f64 = if d2 == 0.0 { 0.0 } else { b2 / d2 }
+    let sigma: Vec<Vec<f64>> = []
+    for i in 0..p {
+        let row: Vec<f64> = []
+        for j in 0..p {
+            let diag: f64 = if i == j { shrinkage * m } else { 0.0 }
+            row.push((1.0 - shrinkage) * s[i][j] + diag)
+        }
+        sigma.push(row)
+    }
+    LedoitWolfResult { sigma, shrinkage }
+}
+
+priv fn project_at(v: [f64], cap: f64, tau: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for x in v {
+        out.push(std.num.min(cap, std.num.max(0.0, x - tau)))
+    }
+    out
+}
+
+priv fn project_total(v: [f64], cap: f64, tau: f64) -> f64 {
+    let sum: f64 = 0.0
+    for x in v {
+        sum += std.num.min(cap, std.num.max(0.0, x - tau))
+    }
+    sum
+}
+
+/// Euclidean projection of v onto the capped simplex {w : sum w = 1, 0 <= w_i <= cap}.
+pub fn project_capped(v: [f64], cap: f64) -> Vec<f64> {
+    let raw_breaks: Vec<f64> = []
+    for x in v {
+        raw_breaks.push(x)
+        raw_breaks.push(x - cap)
+    }
+    raw_breaks.sort_by { a, b => f64_cmp(a, b) }
+    let breaks: Vec<f64> = []
+    for x in raw_breaks {
+        if breaks.len() == 0 || breaks[breaks.len() - 1] != x {
+            breaks.push(x)
+        }
+    }
+    for k in 1..breaks.len() {
+        let low: f64 = breaks[k - 1]
+        let high: f64 = breaks[k]
+        let above: f64 = project_total(v, cap, low)
+        let below: f64 = project_total(v, cap, high)
+        if above >= 1.0 && below <= 1.0 {
+            let tau: f64 = if above == below { low } else { low + ((above - 1.0) / (above - below)) * (high - low) }
+            return project_at(v, cap, tau)
+        }
+    }
+    let out: Vec<f64> = []
+    for _ in 0..v.len() { out.push(cap) }
+    out
+}
+
+/// Solve A x = b for each right-hand side, A symmetric positive semidefinite, by Cholesky.
+priv fn solve_symmetric(a: [Vec<f64>], rhs: [Vec<f64>]) -> Vec<Vec<f64>> {
+    let n: u64 = a.len()
+    let max_diag: f64 = 0.0
+    for i in 0..n {
+        if i == 0 || a[i][i] > max_diag { max_diag = a[i][i] }
+    }
+    let floor: f64 = OPT_TOLERANCE * max_diag
+    let l: Vec<Vec<f64>> = []
+    for _ in 0..n {
+        let row: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        l.push(row)
+    }
+    for j in 0..n {
+        let pivot: f64 = a[j][j]
+        for k in 0..j { pivot -= l[j][k] * l[j][k] }
+        l[j][j] = std.num.max(pivot, floor).sqrt()
+        for i in (j + 1)..n {
+            let val: f64 = a[i][j]
+            for k in 0..j { val -= l[i][k] * l[j][k] }
+            l[i][j] = val / l[j][j]
+        }
+    }
+    let solutions: Vec<Vec<f64>> = []
+    for r in 0..rhs.len() {
+        let y: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        for i in 0..n {
+            let val: f64 = rhs[r][i]
+            for k in 0..i { val -= l[i][k] * y[k] }
+            y[i] = val / l[i][i]
+        }
+        let i: u64 = n
+        while i > 0 {
+            i -= 1
+            let val: f64 = y[i]
+            for k in (i + 1)..n { val -= l[k][i] * y[k] }
+            y[i] = val / l[i][i]
+        }
+        solutions.push(y)
+    }
+    solutions
+}
+
+// Active-set state: 0 = free, 1 = low (0), 2 = high (cap).
+/// Minimize w' Sigma w / 2 - lambda mu' w over the capped simplex by primal active-set.
+pub fn mean_variance(sigma: [Vec<f64>], mu: [f64], lambda: f64, cap: f64, start: Option<Vec<f64>>) -> Vec<f64> {
+    let n: u64 = sigma.len()
+    let w: Vec<f64> = if start is .Some(s) {
+        s.clone()
+    } else {
+        let eq: Vec<f64> = Vec.filled<f64>(n, 1.0 / n.to_f64())
+        project_capped(eq, cap)
+    }
+    let held: Vec<u8> = []
+    let has_free: bool = false
+    let max_idx: u64 = 0
+    for i in 0..n {
+        if w[i] > w[max_idx] { max_idx = i }
+        if w[i] <= 0.0 {
+            held.push(1u8)
+            w[i] = 0.0
+        } else if w[i] >= cap {
+            held.push(2u8)
+            w[i] = cap
+        } else {
+            held.push(0u8)
+            has_free = true
+        }
+    }
+    if !has_free && n > 0 {
+        held[max_idx] = 0u8
+    }
+    let max_diag: f64 = 0.0
+    let max_mu: f64 = 0.0
+    for i in 0..n {
+        if i == 0 || sigma[i][i] > max_diag { max_diag = sigma[i][i] }
+        let am: f64 = mu[i].abs()
+        if i == 0 || am > max_mu { max_mu = am }
+    }
+    let scale: f64 = std.num.max(max_diag, lambda * max_mu)
+    for _ in 0..OPT_ACTIVE_SET_ITERS {
+        let free: Vec<u64> = []
+        let held_sum: f64 = 0.0
+        for i in 0..n {
+            if held[i] == 0u8 { free.push(i) } else { held_sum += w[i] }
+        }
+        let left: f64 = 1.0 - held_sum
+        let nf: u64 = free.len()
+        let b: Vec<f64> = []
+        let sub_sigma: Vec<Vec<f64>> = []
+        for fi in 0..nf {
+            let i: u64 = free[fi]
+            let held_dot: f64 = 0.0
+            for j in 0..n {
+                if held[j] != 0u8 { held_dot += sigma[i][j] * w[j] }
+            }
+            b.push(lambda * mu[i] - held_dot)
+            let row: Vec<f64> = []
+            for fj in 0..nf {
+                row.push(sigma[i][free[fj]])
+            }
+            sub_sigma.push(row)
+        }
+        let ones_rhs: Vec<f64> = Vec.filled<f64>(nf, 1.0)
+        let sols: Vec<Vec<f64>> = solve_symmetric(sub_sigma, [ones_rhs, b])
+        let ones: Vec<f64> = sols[0].clone()
+        let base: Vec<f64> = sols[1].clone()
+        let sum_base: f64 = 0.0
+        let sum_ones: f64 = 0.0
+        for k in 0..nf {
+            sum_base += base[k]
+            sum_ones += ones[k]
+        }
+        let nu: f64 = (left - sum_base) / sum_ones
+        let target: Vec<f64> = []
+        for k in 0..nf { target.push(base[k] + nu * ones[k]) }
+        let step: f64 = 1.0
+        let blocking: Option<u64> = .None
+        let rising: bool = false
+        if nf > 1 {
+            for k in 0..nf {
+                let i: u64 = free[k]
+                let move_v: f64 = target[k] - w[i]
+                if move_v < 0.0 {
+                    let room: f64 = w[i] / (-move_v)
+                    if room < step {
+                        step = room
+                        blocking = .Some(i)
+                        rising = false
+                    }
+                } else if move_v > 0.0 {
+                    let room: f64 = (cap - w[i]) / move_v
+                    if room < step {
+                        step = room
+                        blocking = .Some(i)
+                        rising = true
+                    }
+                }
+            }
+        }
+        for k in 0..nf {
+            let i: u64 = free[k]
+            w[i] = w[i] + step * (target[k] - w[i])
+        }
+        if blocking is .Some(bi) {
+            held[bi] = if rising { 2u8 } else { 1u8 }
+            w[bi] = if rising { cap } else { 0.0 }
+            continue
+        }
+        let sw: Vec<f64> = times(sigma, w)
+        let worst: Option<u64> = .None
+        let most: f64 = OPT_TOLERANCE * scale
+        for i in 0..n {
+            let grad: f64 = sw[i] - lambda * mu[i]
+            let pull: f64 = if held[i] == 1u8 { nu - grad } else if held[i] == 2u8 { grad - nu } else { 0.0 }
+            if pull > most {
+                most = pull
+                worst = .Some(i)
+            }
+        }
+        if worst is .Some(wi) {
+            held[wi] = 0u8
+        } else {
+            return w
+        }
+    }
+    w
+}
+
+priv fn same_holding(a: [f64], b: [f64], cap: f64) -> bool {
+    for i in 0..a.len() {
+        let sa: u8 = if a[i] <= 0.0 { 0u8 } else if a[i] >= cap { 2u8 } else { 1u8 }
+        let sb: u8 = if b[i] <= 0.0 { 0u8 } else if b[i] >= cap { 2u8 } else { 1u8 }
+        if sa != sb { return false }
+    }
+    true
+}
+
+priv fn max_return(mu: [f64], cap: f64) -> f64 {
+    let sorted: Vec<f64> = []
+    for x in mu { sorted.push(x) }
+    sorted.sort_by { a, b => f64_cmp(b, a) }
+    let left: f64 = 1.0
+    let total: f64 = 0.0
+    for v in sorted {
+        let take: f64 = std.num.min(cap, left)
+        total += take * v
+        left -= take
+    }
+    total
+}
+
+priv fn solve_point(sigma: [Vec<f64>], mu: [f64], cap: f64, lambda: f64, near: Option<Vec<f64>>) -> Solved {
+    let weights: Vec<f64> = mean_variance(sigma, mu, lambda, cap, near)
+    let ret: f64 = dot(weights, mu)
+    Solved { lambda, weights, ret }
+}
+
+priv fn frontier_of(sigma: [Vec<f64>], mu: [f64], cap: f64) -> FrontierEnds {
+    let first: Solved = solve_point(sigma, mu, cap, 0.0, .None)
+    let top: f64 = max_return(mu, cap)
+    let min_mu: f64 = mu[0]
+    let max_mu: f64 = mu[0]
+    for v in mu {
+        if v < min_mu { min_mu = v }
+        if v > max_mu { max_mu = v }
+    }
+    let spread: f64 = max_mu - min_mu
+    let init_lam: f64 = if spread > 0.0 { 1.0 / spread } else { 1.0 }
+    let last: Solved = solve_point(sigma, mu, cap, init_lam, .Some(first.weights.clone()))
+    for _ in 0..OPT_SEARCH_STEPS {
+        if !(last.ret < top - OPT_END_TOLERANCE * spread) { break }
+        last = solve_point(sigma, mu, cap, last.lambda * 2.0, .Some(last.weights.clone()))
+    }
+    FrontierEnds { first, last }
+}
+
+priv fn rises(a: Solved, b: Solved) -> bool {
+    b.ret - a.ret > OPT_END_TOLERANCE * (a.ret.abs() + b.ret.abs())
+}
+
+priv fn between(a: Solved, b: Solved, t: f64) -> Solved {
+    let weights: Vec<f64> = []
+    for i in 0..a.weights.len() {
+        weights.push(a.weights[i] + t * (b.weights[i] - a.weights[i]))
+    }
+    Solved {
+        lambda: a.lambda + t * (b.lambda - a.lambda),
+        weights,
+        ret: a.ret + t * (b.ret - a.ret),
+    }
+}
+
+priv fn at_return(sigma: [Vec<f64>], mu: [f64], cap: f64, move first: Solved, move last: Solved, target: f64) -> Vec<f64> {
+    let low: Solved = first
+    let high: Solved = last
+    for _ in 0..OPT_SEARCH_STEPS {
+        if same_holding(low.weights, high.weights, cap) { break }
+        let mid: Solved = solve_point(sigma, mu, cap, (low.lambda + high.lambda) / 2.0, .Some(low.weights.clone()))
+        if mid.ret < target { low = mid } else { high = mid }
+    }
+    if high.ret > low.ret {
+        between(low, high, (target - low.ret) / (high.ret - low.ret)).weights
+    } else {
+        high.weights.clone()
+    }
+}
+
+priv fn line_peak(sigma: [Vec<f64>], a: Solved, b: Solved, risk_free: f64) -> Option<Solved> {
+    if !rises(a.clone(), b.clone()) { return .None }
+    let d: Vec<f64> = []
+    for i in 0..a.weights.len() { d.push(b.weights[i] - a.weights[i]) }
+    let c0: f64 = a.ret - risk_free
+    let c1: f64 = b.ret - a.ret
+    let q0: f64 = quadratic(sigma, a.weights)
+    let q1: f64 = dot(a.weights, times(sigma, d))
+    let q2: f64 = quadratic(sigma, d)
+    let denom: f64 = c1 * q1 - c0 * q2
+    if denom == 0.0 { .None } else { .Some(between(a, b, (c0 * q1 - c1 * q0) / denom)) }
+}
+
+priv fn sharpe_of(sigma: [Vec<f64>], point: Solved, risk_free: f64) -> f64 {
+    (point.ret - risk_free) / quadratic(sigma, point.weights).sqrt()
+}
+
+/// Maximum-Sharpe tangency portfolio under the cap.
+pub fn max_sharpe(sigma: [Vec<f64>], mu: [f64], risk_free: f64, cap: f64) -> Option<Vec<f64>> {
+    let ends: FrontierEnds = frontier_of(sigma, mu, cap)
+    if ends.last.ret <= risk_free { return .None }
+    let ratio: f64 = (5.0f64.sqrt() - 1.0) / 2.0
+    let low: f64 = 0.0
+    let high: f64 = ends.last.lambda
+    let left: Solved = solve_point(sigma, mu, cap, high - ratio * (high - low), .Some(ends.first.weights.clone()))
+    let right: Solved = solve_point(sigma, mu, cap, low + ratio * (high - low), .Some(left.weights.clone()))
+    let candidates: Vec<Solved> = [ends.first.clone(), ends.last.clone()]
+    for _ in 0..OPT_SEARCH_STEPS {
+        if !(high - low > OPT_TOLERANCE * ends.last.lambda) { break }
+        if right.lambda > left.lambda && same_holding(left.weights, right.weights, cap) {
+            if line_peak(sigma, left.clone(), right.clone(), risk_free) is .Some(peak) {
+                if peak.lambda > low && peak.lambda < high {
+                    let solved: Solved = solve_point(sigma, mu, cap, peak.lambda, .Some(left.weights.clone()))
+                    let s_solved: f64 = sharpe_of(sigma, solved.clone(), risk_free)
+                    let s_best_lr: f64 = std.num.max(sharpe_of(sigma, left.clone(), risk_free), sharpe_of(sigma, right.clone(), risk_free))
+                    if same_holding(solved.weights, left.weights, cap) && s_solved >= s_best_lr {
+                        candidates.push(solved)
+                        break
+                    }
+                }
+            }
+        }
+        if rises(left.clone(), right.clone()) && sharpe_of(sigma, left.clone(), risk_free) < sharpe_of(sigma, right.clone(), risk_free) {
+            low = left.lambda
+            left = right
+            right = solve_point(sigma, mu, cap, low + ratio * (high - low), .Some(left.weights.clone()))
+        } else {
+            high = right.lambda
+            right = left
+            left = solve_point(sigma, mu, cap, high - ratio * (high - low), .Some(right.weights.clone()))
+        }
+    }
+    candidates.push(left)
+    candidates.push(right)
+    let best_idx: u64 = 0
+    let best_s: f64 = sharpe_of(sigma, candidates[0].clone(), risk_free)
+    for i in 1..candidates.len() {
+        let s: f64 = sharpe_of(sigma, candidates[i].clone(), risk_free)
+        if s > best_s {
+            best_s = s
+            best_idx = i
+        }
+    }
+    .Some(candidates[best_idx].weights.clone())
+}
+
+/// Evenly spaced least-variance weights along the efficient frontier.
+pub fn frontier(sigma: [Vec<f64>], mu: [f64], cap: f64, points: u64) -> Vec<Vec<f64>> {
+    let ends: FrontierEnds = frontier_of(sigma, mu, cap)
+    if points < 2 || ends.last.ret - ends.first.ret <= OPT_TOLERANCE {
+        return [ends.first.weights]
+    }
+    let out: Vec<Vec<f64>> = [ends.first.weights.clone()]
+    for k in 1..(points - 1) {
+        let target: f64 = ends.first.ret + (k.to_f64() / (points - 1).to_f64()) * (ends.last.ret - ends.first.ret)
+        out.push(at_return(sigma, mu, cap, ends.first.clone(), ends.last.clone(), target))
+    }
+    out.push(ends.last.weights)
+    out
+}
+
+/// Equal risk contributions (long-only) by cyclical coordinate descent.
+pub fn risk_parity(sigma: [Vec<f64>]) -> Option<Vec<f64>> {
+    let n: u64 = sigma.len()
+    let nf: f64 = n.to_f64()
+    let y: Vec<f64> = []
+    for i in 0..n { y.push(1.0 / sigma[i][i].sqrt()) }
+    for _ in 0..OPT_RISK_PARITY_SWEEPS {
+        let moved: f64 = 0.0
+        for i in 0..n {
+            let own: f64 = sigma[i][i]
+            let c: f64 = 0.0
+            for j in 0..n {
+                if j != i { c += sigma[i][j] * y[j] }
+            }
+            let next: f64 = (-c + (c * c + (4.0 * own) / nf).sqrt()) / (2.0 * own)
+            let diff: f64 = (next - y[i]).abs() / next
+            if diff > moved { moved = diff }
+            y[i] = next
+        }
+        if moved <= OPT_TOLERANCE { break }
+    }
+    let total: f64 = 0.0
+    for v in y { total += v }
+    let weights: Vec<f64> = []
+    for v in y { weights.push(v / total) }
+    let shares: Vec<f64> = variance_shares(sigma, weights)
+    if shares.len() == 0 { return .None }
+    let target: f64 = 1.0 / nf
+    for sh in shares {
+        if (sh - target).abs() > OPT_SHARE_TOLERANCE { return .None }
+    }
+    .Some(weights)
+}
+
+priv fn make_point(labels: [str], w: [f64], sigma: [Vec<f64>], mu: [f64], risk_free: f64, per_year: u64) -> OptPoint {
+    let py: f64 = per_year.to_f64()
+    let annual_ret: f64 = dot(w, mu) * py
+    let vol: f64 = (quadratic(sigma, w) * py).sqrt()
+    let sharpe: Option<f64> = if vol > 0.0 { .Some(round((annual_ret - risk_free * py) / vol, 3)) } else { .None }
+    let shares: Vec<f64> = variance_shares(sigma, w)
+    let entries: Vec<WeightEntry> = []
+    for i in 0..labels.len() {
+        let share_pct: Option<f64> = if shares.len() > 0 { .Some(round(shares[i] * 100.0, 2)) } else { .None }
+        entries.push(WeightEntry { label: labels[i].clone(), weight: w[i], risk_share_pct: share_pct })
+    }
+    OptPoint {
+        weights: entries,
+        return_pct: round(annual_ret * 100.0, 2),
+        volatility_pct: round(vol * 100.0, 2),
+        sharpe,
+    }
+}
+
+/// Optimize portfolio weights by method (`min_variance`, `max_sharpe`, `risk_parity`).
+pub fn optimize_of(req: OptimizeRequest) -> Optimization fails { Error } {
+    let n: u64 = req.series.len()
+    let cap: f64 = req.max_weight ?? 1.0
+    if req.method != "risk_parity" && cap * n.to_f64() < 1.0 - OPT_TOLERANCE {
+        fail Error { message: "a max_weight of $cap across $n holdings cannot reach a total of 1; the smallest cap for $n holdings is ${round(1.0 / n.to_f64(), 4)}" }
+    }
+    let returns: SharedReturns = shared_returns(req.series.clone())?
+    let columns: Vec<Vec<f64>> = returns.columns.clone()
+    let dates: Vec<str> = returns.dates.clone()
+    let per_year: u64 = returns.per_year
+    let labels: Vec<str> = returns.labels.clone()
+    for i in 0..columns.len() {
+        let same: bool = true
+        for r in columns[i] {
+            if r != columns[i][0] { same = false; break }
+        }
+        if same {
+            fail Error { message: "${labels[i]} does not move over these dates, so its risk is not defined" }
+        }
+    }
+    let lw: LedoitWolfResult = ledoit_wolf(columns.clone())
+    let mu: Vec<f64> = []
+    for col in columns { mu.push(mean(col)) }
+    let risk_free: f64 = req.risk_free_pct / 100.0 / per_year.to_f64()
+    let notes: Vec<str> = []
+    if req.max_weight is .Some(_) && req.method == "risk_parity" {
+        notes.push("risk parity's weights follow from the risk contributions alone; max_weight does not apply to them".clone())
+    }
+    let weights: Vec<f64> = []
+    if req.method == "min_variance" {
+        weights = mean_variance(lw.sigma.clone(), mu.clone(), 0.0, cap, .None)
+    } else if req.method == "risk_parity" {
+        let .Some(parity) = risk_parity(lw.sigma.clone()) else {
+            fail Error { message: "risk parity did not reach equal shares of risk over these dates: a mix of the holdings has little or no variance; min_variance gives that mix" }
+        }
+        weights = parity
+    } else {
+        let .Some(best) = max_sharpe(lw.sigma.clone(), mu.clone(), risk_free, cap) else {
+            fail Error { message: "no long-only weights earn more than the risk-free rate over these dates; max_sharpe ranks only weights that do (below it, a higher Sharpe ratio favours more volatility). min_variance and risk_parity need no return estimate" }
+        }
+        weights = best
+    }
+    let points: u64 = if req.method == "risk_parity" { 0 } else { req.frontier_points }
+    if req.method != "risk_parity" {
+        notes.push("expected returns are the mean daily returns of this window, which are noisy estimates: max_sharpe and the frontier move with them, while min_variance and risk_parity use no return estimate".clone())
+    }
+    let frontier_out: Vec<OptPoint> = []
+    if points >= 1 {
+        let f_weights: Vec<Vec<f64>> = frontier(lw.sigma.clone(), mu.clone(), cap, points)
+        for fw in f_weights {
+            frontier_out.push(make_point(labels, fw, lw.sigma, mu, risk_free, per_year))
+        }
+    }
+    Optimization {
+        method: req.method.clone(),
+        from: dates[0].clone(),
+        to: dates[dates.len() - 1].clone(),
+        returns: dates.len() - 1,
+        sessions_per_year: per_year,
+        shrinkage: round(lw.shrinkage, 4),
+        max_weight: req.max_weight,
+        portfolio: make_point(labels, weights, lw.sigma, mu, risk_free, per_year),
+        frontier: frontier_out,
+        notes,
+    }
+}
+
+test "project_capped and risk_parity basics" {
+    let p = project_capped([0.8, 0.2, 0.0], 0.5)
+    assert p.len() == 3
+    assert (p[0] - 0.5).abs() < 1e-9
+    assert (p[1] - 0.35).abs() < 1e-9
+    assert (p[2] - 0.15).abs() < 1e-9
+    let sigma: Vec<Vec<f64>> = [[0.04, 0.0], [0.0, 0.01]]
+    let .Some(rp) = risk_parity(sigma) else { assert false; return }
+    assert (rp[0] - 1.0 / 3.0).abs() < 1e-6
+    assert (rp[1] - 2.0 / 3.0).abs() < 1e-6
+}

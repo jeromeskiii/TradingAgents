@@ -1,0 +1,331 @@
+/// A sector's companies ranked by one statement line.
+/// Ported from src/compute/screen.ts.
+namespace ta.compute
+
+priv const OFF_CALENDAR_DAYS: i64 = 183
+priv const LENGTH_DAYS: i64 = 30
+
+/// One company's value of a line for one fiscal year, as a sector screen reads it.
+@derive(std.Json)
+pub struct ScreenRow {
+    pub ciks: Vec<str>
+    pub name: Option<str> = .None
+    pub symbols: Vec<str>
+    pub value: Option<f64> = .None
+    pub unit: Option<str> = .None
+    pub unit_group: Option<str> = .None
+    pub period_start: Option<str> = .None
+    pub period_end: Option<str> = .None
+    pub derivation: Option<str> = .None
+    pub missing_because: Option<str> = .None
+    pub accession: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Ranked {
+    pub name: str
+    pub symbol: Option<str>
+    pub value: f64
+    pub period_end: Option<str>
+    pub off_calendar: bool
+    pub derived: Option<str>
+    pub prior: Option<f64>
+    pub change: Option<f64>
+    pub change_pct: Option<f64>
+    pub no_change_because: Option<str>
+    pub accession: Option<str>
+}
+
+@derive(std.Json)
+pub struct Count {
+    pub reason: str
+    pub companies: u64
+}
+
+@derive(std.Json)
+pub struct OtherUnit {
+    pub unit: str
+    pub companies: u64,
+    pub examples: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Screen {
+    pub unit: Option<str>
+    pub in_unit: u64
+    pub eligible: u64
+    pub not_eligible: Vec<Count>
+    pub ranked: Vec<Ranked>
+    pub other_units: Vec<OtherUnit>
+    pub read: u64
+    pub with_value: u64
+    pub without_value: Vec<Count>
+    pub derived: u64
+    pub off_calendar: u64
+    pub usual_end: Option<str>
+    pub first_end: Option<str>
+    pub last_end: Option<str>
+}
+
+@derive(std.Json)
+pub struct ScreenRequest {
+    pub current: Vec<ScreenRow>
+    pub prior: Vec<ScreenRow> = []
+    @std.Json(rename: "rankBy")
+    pub rank_by: str
+    pub order: str
+    pub top: u64
+}
+
+priv struct ChangeResult {
+    prior: Option<f64>
+    change: Option<f64>
+    change_pct: Option<f64>
+    no_change_because: Option<str>
+}
+
+priv fn none_change(why: str, prior: Option<f64>) -> ChangeResult {
+    ChangeResult { prior, change: .None, change_pct: .None, no_change_because: .Some(why.clone()) }
+}
+
+priv fn row_length(row: ScreenRow) -> Option<i64> {
+    if row.period_start is .Some(start) && row.period_end is .Some(end) {
+        .Some(days_between(start, end))
+    } else {
+        .None
+    }
+}
+
+priv fn change_of(row: ScreenRow, before: Option<ScreenRow>, group: str) -> ChangeResult {
+    if before is .None { return none_change("prior year missing", .None) }
+    let prev: ScreenRow = before ?? row
+    let prev_value: Option<f64> = prev.value
+    if prev_value is .None { return none_change("prior year missing", .None) }
+    let before_value: f64 = prev_value ?? 0.0
+    let same_group: bool = if prev.unit_group is .Some(g) { g == group } else { false }
+    if !same_group { return none_change("prior year in another unit", .None) }
+    let instants: bool = row.period_start is .None && prev.period_start is .None
+    let now: Option<i64> = row_length(row)
+    let then: Option<i64> = row_length(prev)
+    if !instants {
+        if now is .None || then is .None {
+            return none_change("the two years are not of the same length", .Some(before_value))
+        }
+        let span: i64 = (now ?? 0) - (then ?? 0)
+        let diff: i64 = if span < 0 { -span } else { span }
+        if diff > LENGTH_DAYS {
+            return none_change("the two years are not of the same length", .Some(before_value))
+        }
+    }
+    let change: f64 = (row.value ?? 0.0) - before_value
+    if before_value <= 0.0 {
+        return ChangeResult {
+            prior: .Some(before_value),
+            change: .Some(change),
+            change_pct: .None,
+            no_change_because: .Some("prior year not positive"),
+        }
+    }
+    ChangeResult {
+        prior: .Some(before_value),
+        change: .Some(change),
+        change_pct: .Some(round((change / before_value) * 100.0, 2)),
+        no_change_because: .None,
+    }
+}
+
+priv fn most_common(values: Vec<str>) -> Option<str> {
+    let counts: Map<str, u64> = Map.new()
+    for value in values {
+        let n: u64 = counts.lookup(value.clone()) ?? 0
+        counts.insert(value.clone(), n + 1)
+    }
+    let entries: Vec<(str, u64)> = []
+    for key in counts.keys_view() {
+        entries.push((key.clone(), counts.get(key) ?? 0))
+    }
+    entries.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    if entries.len() > 0 { .Some(entries[0].0.clone()) } else { .None }
+}
+
+/// Rank a sector's companies by the value of one statement line or its change.
+pub fn screen_of(input: ScreenRequest) -> Screen {
+    let current: Vec<ScreenRow> = input.current
+    let prior_rows: Vec<ScreenRow> = input.prior
+    let valued: Vec<u64> = []
+    for i in 0..current.len() {
+        if current[i].value is .Some(_) { valued.push(i) }
+    }
+    // The unit group most of the sector reports in is the one ranked; others are listed apart.
+    let group_map: Map<str, Vec<u64>> = Map.new()
+    for i in valued {
+        let key: str = (current[i].unit_group ?? "unknown").clone()
+        let existing: Vec<u64> = group_map.lookup(key.clone()) ?? []
+        let next: Vec<u64> = existing.clone()
+        next.push(i)
+        group_map.insert(key, next)
+    }
+    let groups: Vec<(str, Vec<u64>)> = []
+    for key in group_map.keys_view() {
+        groups.push((key.clone(), group_map.get(key) ?? []))
+    }
+    groups.sort_by { a, b => if a.1.len() > b.1.len() { .Less } else if a.1.len() < b.1.len() { .Greater } else { .Equal } }
+    let main_key: Option<str> = if groups.len() > 0 { .Some(groups[0].0.clone()) } else { .None }
+    let main_members: Vec<u64> = if groups.len() > 0 { groups[0].1.clone() } else { [] }
+
+    let ends: Vec<str> = []
+    for i in valued {
+        if current[i].period_end is .Some(end) { ends.push(end.clone()) }
+    }
+    ends.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let end_months: Vec<str> = []
+    for end in ends { end_months.push(end[0..7].clone()) }
+    let usual: Option<str> = most_common(end_months)
+
+    let prior_by: Map<str, u64> = Map.new()
+    for i in 0..prior_rows.len() {
+        for cik in prior_rows[i].ciks.clone() {
+            prior_by.insert(cik.clone(), i)
+        }
+    }
+
+    let rows: Vec<Ranked> = []
+    for idx in main_members {
+        let row: ScreenRow = current[idx].clone()
+        let before_idx: Option<u64> = {
+            let found: Option<u64> = .None
+            for cik in row.ciks.clone() {
+                if prior_by.lookup(cik.clone()) is .Some(p) {
+                    found = .Some(p)
+                    break
+                }
+            }
+            found
+        }
+        let before: Option<ScreenRow> = if before_idx is .Some(p) { .Some(prior_rows[p].clone()) } else { .None }
+        let group: str = main_key ?? "".clone()
+        let change: ChangeResult = change_of(row.clone(), before, group)
+        let name: str = (row.name ?? "unnamed").clone()
+        let symbol: Option<str> = if row.symbols.len() > 0 {
+            if row.symbols.len() > 1 {
+                .Some("${row.symbols[0]} +${row.symbols.len() - 1}")
+            } else {
+                .Some(row.symbols[0].clone())
+            }
+        } else {
+            .None
+        }
+        let off_calendar: bool = if usual is .Some(u) && row.period_end is .Some(end) {
+            let mid: str = "$u-15"
+            let shift: i64 = days_between(mid, end)
+            let abs_shift: i64 = if shift < 0 { -shift } else { shift }
+            abs_shift > OFF_CALENDAR_DAYS
+        } else {
+            false
+        }
+        let derived: Option<str> = if row.derivation is .Some(d) && d != "filed" && d != "" {
+            .Some(d.clone())
+        } else {
+            .None
+        }
+        rows.push(Ranked {
+            name,
+            symbol,
+            value: row.value ?? 0.0,
+            period_end: row.period_end.clone(),
+            off_calendar,
+            derived,
+            prior: change.prior,
+            change: change.change,
+            change_pct: change.change_pct,
+            no_change_because: change.no_change_because,
+            accession: row.accession.clone(),
+        })
+    }
+
+    let rank_by_change: bool = input.rank_by == "change"
+    let mut_pool: Vec<Ranked> = []
+    for row in rows.clone() {
+        let has_key: bool = if rank_by_change { row.change_pct is .Some(_) } else { true }
+        if has_key { mut_pool.push(row.clone()) }
+    }
+    let excluded: Map<str, u64> = Map.new()
+    for row in rows.clone() {
+        let has_key: bool = if rank_by_change { row.change_pct is .Some(_) } else { true }
+        if !has_key {
+            let reason: str = (row.no_change_because ?? "no change").clone()
+            let n: u64 = excluded.lookup(reason.clone()) ?? 0
+            excluded.insert(reason, n + 1)
+        }
+    }
+    let desc: bool = input.order == "desc"
+    mut_pool.sort_by { a, b =>
+        let ka: f64 = if rank_by_change { a.change_pct ?? 0.0 } else { a.value }
+        let kb: f64 = if rank_by_change { b.change_pct ?? 0.0 } else { b.value }
+        let diff: f64 = (ka - kb) * (if desc { -1.0 } else { 1.0 })
+        if diff < 0.0 { .Less } else if diff > 0.0 { .Greater } else { .Equal }
+    }
+    let take: u64 = std.num.min(input.top, mut_pool.len())
+    let ranked: Vec<Ranked> = mut_pool.slice(0, take)
+
+    let missing: Map<str, u64> = Map.new()
+    for row in current.clone() {
+        if row.value is .None {
+            let reason: str = (row.missing_because ?? "not served").clone()
+            let n: u64 = missing.lookup(reason.clone()) ?? 0
+            missing.insert(reason, n + 1)
+        }
+    }
+    let not_eligible: Vec<Count> = []
+    for key in excluded.keys_view() {
+        not_eligible.push(Count { reason: key.clone(), companies: excluded.get(key) ?? 0 })
+    }
+    let without_value: Vec<Count> = []
+    for key in missing.keys_view() {
+        without_value.push(Count { reason: key.clone(), companies: missing.get(key) ?? 0 })
+    }
+    let limit: u64 = std.num.min(6, groups.len())
+    let other_units: Vec<OtherUnit> = []
+    for g in 1..limit {
+        let members: Vec<u64> = groups[g].1.clone()
+        let first: u64 = members[0]
+        let unit: str = (current[first].unit ?? "unknown").clone()
+        let examples: Vec<str> = []
+        let ex_limit: u64 = std.num.min(3, members.len())
+        for k in 0..ex_limit {
+            let name: str = (current[members[k]].name ?? "unnamed").clone()
+            examples.push(name)
+        }
+        other_units.push(OtherUnit { unit, companies: members.len(), examples })
+    }
+    let mut_derived: u64 = 0
+    let mut_off: u64 = 0
+    for row in rows {
+        if row.derived is .Some(_) { mut_derived += 1 }
+        if row.off_calendar { mut_off += 1 }
+    }
+    let unit: Option<str> = if groups.len() > 0 {
+        let first: u64 = groups[0].1[0]
+        current[first].unit.clone()
+    } else {
+        .None
+    }
+    let first_end: Option<str> = if ends.len() > 0 { .Some(ends[0].clone()) } else { .None }
+    let last_end: Option<str> = if ends.len() > 0 { .Some(ends[ends.len() - 1].clone()) } else { .None }
+    Screen {
+        unit,
+        in_unit: main_members.len(),
+        eligible: mut_pool.len(),
+        not_eligible,
+        ranked,
+        other_units,
+        read: current.len(),
+        with_value: valued.len(),
+        without_value,
+        derived: mut_derived,
+        off_calendar: mut_off,
+        usual_end: usual,
+        first_end,
+        last_end,
+    }
+}

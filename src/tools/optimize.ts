@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /** Long-only portfolio weights from price series' history, for analysis, from price_history results referenced whole. */
 import { z } from "zod";
-import { type Optimization, optimizeOf, type Point } from "../compute/optimize.js";
+import { optimizeOf } from "../compute/backend.js";
+import type { Optimization, Point } from "../compute/optimize.js";
 import { PORTFOLIO } from "../contracts/limits.js";
 import { referenceTo } from "./references.js";
 import { basisNotes, labelOf, oneCurrency, prepare, RISK_FREE, SERIES } from "./series.js";

@@ -1,0 +1,239 @@
+/// Risk of a portfolio of price series held at constant weights, rebalanced daily.
+/// Ported from src/compute/portfolio.ts.
+namespace ta.compute
+
+pub const WEIGHT_SUM_TOLERANCE: f64 = 1e-9
+pub const VARIANCE_TOLERANCE: f64 = 1e-12
+
+@derive(std.Json)
+pub struct Holding {
+    pub series: PriceSeries
+    pub weight: f64
+}
+
+@derive(std.Json)
+pub struct HoldingRisk {
+    pub label: str
+    pub given: f64
+    pub weight: f64
+    pub variance_share_pct: Option<f64>
+}
+
+@derive(std.Json)
+pub struct PortfolioCorrelation {
+    pub labels: Vec<str>
+    pub matrix: Vec<Vec<Option<f64>>>
+}
+
+@derive(std.Json)
+pub struct EffectiveHoldings {
+    pub by_weight: f64
+    pub by_risk: Option<f64>
+}
+
+@derive(std.Json)
+pub struct PortfolioRisk {
+    pub holdings: Vec<HoldingRisk>
+    pub risk: Risk
+    pub sessions_per_year: u64
+    pub correlation: PortfolioCorrelation
+    pub effective_holdings: EffectiveHoldings
+    pub benchmark: Option<Relative>
+    pub notes: Vec<str>
+}
+
+pub struct SharedReturns {
+    pub labels: Vec<str>
+    pub dates: Vec<str>
+    pub columns: Vec<Vec<f64>>
+    pub per_year: u64
+}
+
+/// The holdings' daily simple returns on the dates all of them share.
+pub fn shared_returns(series: [PriceSeries]) -> SharedReturns fails { Error } {
+    let inputs: Vec<Series> = []
+    for one in series {
+        inputs.push(Series { label: one.label.clone(), dates: .Some(one.dates.clone()), values: one.values.clone() })
+    }
+    let aligned: Aligned = align(inputs)?
+    let dates: Vec<str> = aligned.dates ?? []
+    for i in 0..series.len() {
+        for close in aligned.columns[i] {
+            if close <= 0.0 {
+                fail Error { message: "${series[i].label} has a close at or below zero, so its returns are not defined" }
+            }
+        }
+    }
+    let returns: u64 = if dates.len() > 0 { dates.len() - 1 } else { 0 }
+    if returns < LEAST_VOLATILITY {
+        fail Error { message: "the series share $returns daily returns; a covariance needs at least 20 (a longer period, or series that trade on the same dates)" }
+    }
+    let columns: Vec<Vec<f64>> = []
+    for i in 0..aligned.columns.len() {
+        columns.push(simple_returns(aligned.columns[i]))
+    }
+    let labels: Vec<str> = []
+    for one in series { labels.push(one.label.clone()) }
+    let mut_per_year: u64 = series[0].per_year
+    for one in series {
+        mut_per_year = std.num.min(mut_per_year, one.per_year)
+    }
+    SharedReturns { labels, dates, columns, per_year: mut_per_year }
+}
+
+/// The sample covariance matrix of the columns (deviations from each mean, over n - 1).
+pub fn covariance(columns: [Vec<f64>]) -> Vec<Vec<f64>> {
+    let n: u64 = if columns.len() > 0 { columns[0].len() } else { 0 }
+    let centred: Vec<Vec<f64>> = []
+    for i in 0..columns.len() {
+        let m: f64 = mean(columns[i])
+        let column: Vec<f64> = []
+        for x in columns[i] { column.push(x - m) }
+        centred.push(column)
+    }
+    let out: Vec<Vec<f64>> = []
+    for i in 0..centred.len() {
+        let row: Vec<f64> = []
+        for j in 0..centred.len() {
+            let sum: f64 = 0.0
+            for t in 0..n {
+                sum += centred[i][t] * centred[j][t]
+            }
+            row.push(sum / (n - 1).to_f64())
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// The matrix times the vector.
+pub fn times(matrix: [Vec<f64>], vector: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..matrix.len() {
+        let sum: f64 = 0.0
+        for j in 0..matrix[i].len() {
+            sum += matrix[i][j] * vector[j]
+        }
+        out.push(sum)
+    }
+    out
+}
+
+/// Each weight's share of the variance; empty when it is 0 within tolerance.
+pub fn variance_shares(sigma: [Vec<f64>], weights: [f64]) -> Vec<f64> {
+    let marginal: Vec<f64> = times(sigma, weights)
+    let mut_variance: f64 = 0.0
+    let mut_apart: f64 = 0.0
+    for i in 0..weights.len() {
+        mut_variance += weights[i] * marginal[i]
+        mut_apart += weights[i] * weights[i] * sigma[i][i]
+    }
+    let out: Vec<f64> = []
+    if mut_variance > VARIANCE_TOLERANCE * mut_apart {
+        for i in 0..weights.len() {
+            out.push((weights[i] * marginal[i]) / mut_variance)
+        }
+    }
+    out
+}
+
+/// Risk of a long-only portfolio held at constant weights.
+pub fn portfolio_risk_of(holdings: [Holding], benchmark: Option<PriceSeries>, risk_free_pct: f64) -> PortfolioRisk fails { Error } {
+    let negative: Vec<str> = []
+    for holding in holdings {
+        if holding.weight < 0.0 { negative.push(holding.series.label.clone()) }
+    }
+    if negative.len() > 0 {
+        let names: str = std.text.join(negative, ", ")
+        fail Error { message: "$names has a negative weight; short positions are outside this long-only measure" }
+    }
+    let mut_total: f64 = 0.0
+    for holding in holdings { mut_total += holding.weight }
+    if !(mut_total > 0.0) {
+        fail Error { message: "the weights sum to 0; give each holding's weight" }
+    }
+    let notes: Vec<str> = []
+    if (mut_total - 1.0).abs() > WEIGHT_SUM_TOLERANCE {
+        let total_text: str = "${round(mut_total, 6)}"
+        notes.push("the weights given sum to $total_text; each is divided by that sum")
+    }
+    let weights: Vec<f64> = []
+    for holding in holdings { weights.push(holding.weight / mut_total) }
+    let series_list: Vec<PriceSeries> = []
+    for holding in holdings { series_list.push(holding.series.clone()) }
+    let returns: SharedReturns = shared_returns(series_list.clone())?
+    let dates: Vec<str> = returns.dates.clone()
+    let columns: Vec<Vec<f64>> = returns.columns.clone()
+    let per_year: u64 = returns.per_year
+    for holding in holdings {
+        if holding.series.per_year != per_year {
+            notes.push("aligned on the $per_year-session calendar all holdings trade on; a return across a gap spans several days")
+            break
+        }
+    }
+    let daily: Vec<f64> = []
+    for t in 0..(dates.len() - 1) {
+        let sum: f64 = 0.0
+        for i in 0..weights.len() {
+            sum += weights[i] * columns[i][t]
+        }
+        daily.push(sum)
+    }
+    let values: Vec<f64> = [100.0]
+    for r in daily {
+        values.push(values[values.len() - 1] * (1.0 + r))
+    }
+    let value_options: Vec<Option<f64>> = []
+    for v in values { value_options.push(.Some(v)) }
+    let portfolio_series = PriceSeries { label: "portfolio".clone(), dates: dates.clone(), values: value_options, per_year }
+    let risk: Risk = risk_of(portfolio_series.clone(), risk_free_pct)?
+    let sigma: Vec<Vec<f64>> = covariance(columns.clone())
+    let shares: Vec<f64> = variance_shares(sigma.clone(), weights.clone())
+    let deviations: Vec<f64> = []
+    for i in 0..sigma.len() { deviations.push(sigma[i][i].sqrt()) }
+    let matrix: Vec<Vec<Option<f64>>> = []
+    for i in 0..sigma.len() {
+        let row: Vec<Option<f64>> = []
+        for j in 0..sigma[i].len() {
+            let scale: f64 = deviations[i] * deviations[j]
+            if scale > 0.0 {
+                row.push(.Some(round(std.num.max(-1.0, std.num.min(1.0, sigma[i][j] / scale)), 4)))
+            } else {
+                row.push(.None)
+            }
+        }
+        matrix.push(row)
+    }
+    let mut_benchmark: Option<Relative> = .None
+    if benchmark is .Some(bm) {
+        try {
+            mut_benchmark = .Some(relative_of(portfolio_series, bm, risk_free_pct)?)
+        } catch {
+            Error { message } => notes.push("no beta: $message")
+        }
+    }
+    let holdings_out: Vec<HoldingRisk> = []
+    for i in 0..holdings.len() {
+        let share: Option<f64> = if shares.len() > 0 { .Some(round(shares[i] * 100.0, 2)) } else { .None }
+        holdings_out.push(HoldingRisk {
+            label: holdings[i].series.label.clone(),
+            given: holdings[i].weight,
+            weight: round(weights[i], 4),
+            variance_share_pct: share,
+        })
+    }
+    let mut_sum_w2: f64 = 0.0
+    for w in weights { mut_sum_w2 += w * w }
+    let mut_sum_s2: f64 = 0.0
+    for s in shares { mut_sum_s2 += s * s }
+    let by_risk: Option<f64> = if shares.len() > 0 { .Some(round(1.0 / mut_sum_s2, 2)) } else { .None }
+    PortfolioRisk {
+        holdings: holdings_out,
+        risk,
+        sessions_per_year: per_year,
+        correlation: PortfolioCorrelation { labels: returns.labels, matrix },
+        effective_holdings: EffectiveHoldings { by_weight: round(1.0 / mut_sum_w2, 2), by_risk },
+        benchmark: mut_benchmark,
+        notes,
+    }
+}

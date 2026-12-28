@@ -1,0 +1,803 @@
+/// Technical indicators of daily bars, ported from src/compute/indicators.ts.
+/// TA-Lib conventions for seeding and deviation.
+namespace ta.compute
+
+@derive(std.Json)
+pub struct Bars {
+    pub dates: Vec<str>
+    pub highs: Vec<Option<f64>>
+    pub lows: Vec<Option<f64>>
+    pub closes: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct IndicatorRequest {
+    pub name: str
+    pub periods: Option<Vec<u64>> = .None
+}
+
+@derive(std.Json)
+pub struct IndicatorsRequest {
+    pub bars: Bars
+    pub requests: Vec<IndicatorRequest>
+    pub from: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Dated {
+    pub date: str
+    pub value: f64
+}
+
+@derive(std.Json)
+pub struct Facts {
+    pub values: u64
+    pub start: Dated
+    pub end: Dated
+    pub change: f64
+    pub min: Dated
+    pub max: Dated
+    pub slope: Option<f64>
+}
+
+@derive(std.Json)
+pub struct Line {
+    pub column: str
+    pub label: str
+    pub weight: str
+    pub latest: Option<Dated>
+    pub facts: Option<Facts>
+}
+
+@derive(std.Json)
+pub struct CrossingEvent {
+    pub date: str
+    pub event: str
+}
+
+@derive(std.Json)
+pub struct Crossings {
+    pub kind: str
+    pub since: Option<str>
+    pub side: Option<str>
+    pub total: u64
+    pub events: Vec<CrossingEvent>
+}
+
+@derive(std.Json)
+pub struct IndicatorEntry {
+    pub label: str
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub periods: Option<Vec<u64>> = .None
+    @std.Json(omit_empty: true)
+    pub definition: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub needs: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub lines: Option<Vec<Line>> = .None
+    @std.Json(omit_empty: true)
+    pub crossings: Option<Vec<Crossings>> = .None
+}
+
+@derive(std.Json)
+pub struct IndicatorsOutput {
+    pub columns: Map<str, Vec<Option<f64>>>
+    pub results: Vec<IndicatorEntry>
+}
+
+priv struct Crossing {
+    priv date: str
+    priv direction: str
+}
+
+priv struct CrossingsRaw {
+    priv since: Option<str>
+    priv side: Option<str>
+    priv crossings: Vec<Crossing>
+}
+
+priv struct ComputedLine {
+    priv column: str
+    priv label: str
+    priv weight: str
+    priv values: Vec<Option<f64>>
+}
+
+priv struct CrossingKind {
+    priv kind: str
+    priv a: Vec<Option<f64>>
+    priv b_line: Option<Vec<Option<f64>>>
+    priv b_level: f64
+    priv above: str
+    priv below: str
+}
+
+priv struct BuiltIndicator {
+    priv label: str
+    priv definition: str
+    priv needs: u64
+    priv lines: Vec<ComputedLine>
+    priv kinds: Vec<CrossingKind>
+}
+
+priv fn none_vec(len: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(len)
+    for _ in 0..len { out.push(.None) }
+    out
+}
+
+priv fn to_opt_vec(values: [f64]) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(values.len())
+    for v in values { out.push(.Some(v)) }
+    out
+}
+
+// Moving averages --------------------------------------------------------------------------------
+
+priv fn sma(values: [f64], n: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = none_vec(values.len())
+    if n == 0 { return out }
+    let total: f64 = 0.0
+    for i in 0..values.len() {
+        total += values[i]
+        if i >= n { total -= values[i - n] }
+        if i + 1 >= n { out[i] = .Some(total / n.to_f64()) }
+    }
+    out
+}
+
+priv fn smoothed(values: [f64], n: u64, alpha: f64, seed_end: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = none_vec(values.len())
+    if n == 0 || seed_end >= values.len() || seed_end + 1 < n { return out }
+    let level: f64 = 0.0
+    let start: u64 = seed_end + 1 - n
+    for i in start..(seed_end + 1) {
+        level += values[i]
+    }
+    level /= n.to_f64()
+    out[seed_end] = .Some(level)
+    for i in (seed_end + 1)..values.len() {
+        level = (values[i] - level) * alpha + level
+        out[i] = .Some(level)
+    }
+    out
+}
+
+priv fn ema(values: [f64], n: u64, seed_end: u64) -> Vec<Option<f64>> {
+    smoothed(values, n, 2.0 / (n + 1).to_f64(), seed_end)
+}
+
+// Momentum ---------------------------------------------------------------------------------------
+
+priv fn strength(gain: f64, loss: f64) -> Option<f64> {
+    if gain + loss == 0.0 { .None } else { .Some((100.0 * gain) / (gain + loss)) }
+}
+
+priv fn rsi(closes: [f64], n: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = none_vec(closes.len())
+    if n == 0 || closes.len() <= n { return out }
+    let gain: f64 = 0.0
+    let loss: f64 = 0.0
+    for i in 1..(n + 1) {
+        let change: f64 = closes[i] - closes[i - 1]
+        if change < 0.0 { loss -= change } else { gain += change }
+    }
+    gain /= n.to_f64()
+    loss /= n.to_f64()
+    out[n] = strength(gain, loss)
+    for i in (n + 1)..closes.len() {
+        let change: f64 = closes[i] - closes[i - 1]
+        gain *= (n - 1).to_f64()
+        loss *= (n - 1).to_f64()
+        if change < 0.0 { loss -= change } else { gain += change }
+        gain /= n.to_f64()
+        loss /= n.to_f64()
+        out[i] = strength(gain, loss)
+    }
+    out
+}
+
+priv struct MacdLines {
+    priv line: Vec<Option<f64>>
+    priv signal: Vec<Option<f64>>
+    priv histogram: Vec<Option<f64>>
+}
+
+priv fn macd(closes: [f64], fast: u64, slow: u64, signal_n: u64) -> MacdLines {
+    let len: u64 = closes.len()
+    if slow == 0 || len < slow {
+        return MacdLines { line: none_vec(len), signal: none_vec(len), histogram: none_vec(len) }
+    }
+    let first: u64 = slow - 1
+    let slow_line: Vec<Option<f64>> = ema(closes, slow, first)
+    let fast_line: Vec<Option<f64>> = ema(closes, fast, first)
+    let line: Vec<Option<f64>> = none_vec(len)
+    let tail: Vec<f64> = Vec.with_capacity<f64>(len - first)
+    for i in first..len {
+        let diff: f64 = (fast_line[i] ?? 0.0) - (slow_line[i] ?? 0.0)
+        line[i] = .Some(diff)
+        tail.push(diff)
+    }
+    let tail_sig: Vec<Option<f64>> = if signal_n > 0 { ema(tail, signal_n, signal_n - 1) } else { none_vec(tail.len()) }
+    let signal_line: Vec<Option<f64>> = none_vec(len)
+    for j in 0..tail_sig.len() {
+        signal_line[first + j] = tail_sig[j]
+    }
+    let histogram: Vec<Option<f64>> = none_vec(len)
+    for i in 0..len {
+        if line[i] is .Some(v) {
+            if signal_line[i] is .Some(s) {
+                histogram[i] = .Some(v - s)
+            }
+        }
+    }
+    MacdLines { line, signal: signal_line, histogram }
+}
+
+priv fn roc(closes: [f64], n: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = none_vec(closes.len())
+    if n == 0 { return out }
+    for i in n..closes.len() {
+        let before: f64 = closes[i - n]
+        if before > 0.0 {
+            out[i] = .Some((closes[i] / before - 1.0) * 100.0)
+        }
+    }
+    out
+}
+
+priv fn mean_of_defined(values: [Option<f64>], n: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = none_vec(values.len())
+    if n == 0 || values.len() < n { return out }
+    for i in (n - 1)..values.len() {
+        let sum: f64 = 0.0
+        let ok: bool = true
+        for j in (i + 1 - n)..(i + 1) {
+            if values[j] is .Some(v) {
+                sum += v
+            } else {
+                ok = false
+                break
+            }
+        }
+        if ok { out[i] = .Some(sum / n.to_f64()) }
+    }
+    out
+}
+
+priv struct StochLines {
+    priv k: Vec<Option<f64>>
+    priv d: Vec<Option<f64>>
+}
+
+priv fn stochastic(highs: [f64], lows: [f64], closes: [f64], n: u64, smooth: u64) -> StochLines {
+    let raw: Vec<Option<f64>> = none_vec(closes.len())
+    if n > 0 && closes.len() >= n {
+        for i in (n - 1)..closes.len() {
+            let start: u64 = i + 1 - n
+            let hi: f64 = highs[start]
+            let lo: f64 = lows[start]
+            for j in (start + 1)..(i + 1) {
+                if highs[j] > hi { hi = highs[j] }
+                if lows[j] < lo { lo = lows[j] }
+            }
+            if hi != lo {
+                raw[i] = .Some(((closes[i] - lo) / (hi - lo)) * 100.0)
+            }
+        }
+    }
+    let k: Vec<Option<f64>> = mean_of_defined(raw, smooth)
+    let d: Vec<Option<f64>> = mean_of_defined(k, smooth)
+    StochLines { k, d }
+}
+
+// Volatility -------------------------------------------------------------------------------------
+
+priv struct BollingerLines {
+    priv upper: Vec<Option<f64>>
+    priv middle: Vec<Option<f64>>
+    priv lower: Vec<Option<f64>>
+    priv percent_b: Vec<Option<f64>>
+    priv bandwidth: Vec<Option<f64>>
+}
+
+priv fn bollinger(closes: [f64], n: u64, k: f64) -> BollingerLines {
+    let len: u64 = closes.len()
+    let middle: Vec<Option<f64>> = sma(closes, n)
+    let upper: Vec<Option<f64>> = none_vec(len)
+    let lower: Vec<Option<f64>> = none_vec(len)
+    let percent_b: Vec<Option<f64>> = none_vec(len)
+    let bandwidth: Vec<Option<f64>> = none_vec(len)
+    if n == 0 { return BollingerLines { upper, middle, lower, percent_b, bandwidth } }
+    for i in 0..len {
+        if middle[i] is .Some(m) {
+            let sum_sq: f64 = 0.0
+            for j in (i + 1 - n)..(i + 1) {
+                let d: f64 = closes[j] - m
+                sum_sq += d * d
+            }
+            let width: f64 = k * (sum_sq / n.to_f64()).sqrt()
+            let up: f64 = m + width
+            let lo: f64 = m - width
+            upper[i] = .Some(up)
+            lower[i] = .Some(lo)
+            if width != 0.0 {
+                percent_b[i] = .Some((closes[i] - lo) / (2.0 * width))
+            }
+            if m != 0.0 {
+                bandwidth[i] = .Some(((2.0 * width) / m) * 100.0)
+            }
+        }
+    }
+    BollingerLines { upper, middle, lower, percent_b, bandwidth }
+}
+
+priv fn true_range(highs: [f64], lows: [f64], closes: [f64], i: u64) -> f64 {
+    let high: f64 = highs[i]
+    let low: f64 = lows[i]
+    let prior: f64 = closes[i - 1]
+    std.num.max(high - low, std.num.max((high - prior).abs(), (low - prior).abs()))
+}
+
+priv fn atr(highs: [f64], lows: [f64], closes: [f64], n: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = none_vec(closes.len())
+    if n == 0 || closes.len() <= n { return out }
+    let level: f64 = 0.0
+    for i in 1..(n + 1) {
+        level += true_range(highs, lows, closes, i)
+    }
+    level /= n.to_f64()
+    out[n] = .Some(level)
+    for i in (n + 1)..closes.len() {
+        level = (level * (n - 1).to_f64() + true_range(highs, lows, closes, i)) / n.to_f64()
+        out[i] = .Some(level)
+    }
+    out
+}
+
+priv struct AdxLines {
+    priv plus: Vec<Option<f64>>
+    priv minus: Vec<Option<f64>>
+    priv adx: Vec<Option<f64>>
+}
+
+priv fn adx(highs: [f64], lows: [f64], closes: [f64], n: u64) -> AdxLines {
+    let len: u64 = closes.len()
+    let plus: Vec<Option<f64>> = none_vec(len)
+    let minus: Vec<Option<f64>> = none_vec(len)
+    let index: Vec<Option<f64>> = none_vec(len)
+    if n == 0 || len < 2 { return AdxLines { plus, minus, adx: index } }
+    let up: f64 = 0.0
+    let down: f64 = 0.0
+    let range: f64 = 0.0
+    let indexes: f64 = 0.0
+    let level: f64 = 0.0
+    let nf: f64 = n.to_f64()
+    for i in 1..len {
+        let rise: f64 = highs[i] - highs[i - 1]
+        let fall: f64 = lows[i - 1] - lows[i]
+        let up_move: f64 = if rise > 0.0 && rise > fall { rise } else { 0.0 }
+        let down_move: f64 = if fall > 0.0 && fall > rise { fall } else { 0.0 }
+        let tr: f64 = true_range(highs, lows, closes, i)
+        if i < n {
+            up += up_move
+            down += down_move
+            range += tr
+            continue
+        }
+        up = up - up / nf + up_move
+        down = down - down / nf + down_move
+        range = range - range / nf + tr
+        let plus_di: f64 = if range == 0.0 { 0.0 } else { (100.0 * up) / range }
+        let minus_di: f64 = if range == 0.0 { 0.0 } else { (100.0 * down) / range }
+        plus[i] = .Some(plus_di)
+        minus[i] = .Some(minus_di)
+        let spread: f64 = if plus_di + minus_di == 0.0 { 0.0 } else { (100.0 * (plus_di - minus_di).abs()) / (plus_di + minus_di) }
+        if i < 2 * n - 1 {
+            indexes += spread
+        } else if i == 2 * n - 1 {
+            level = (indexes + spread) / nf
+        } else {
+            level = (level * (n - 1).to_f64() + spread) / nf
+        }
+        if i >= 2 * n - 1 { index[i] = .Some(level) }
+    }
+    AdxLines { plus, minus, adx: index }
+}
+
+// Facts & crossings ------------------------------------------------------------------------------
+
+priv struct Point {
+    priv i: u64
+    priv value: f64
+}
+
+/// The facts of a line's values from session `from` on; None when it has none there.
+pub fn facts_of(dates: [str], values: [Option<f64>], from: u64) -> Option<Facts> {
+    let points: Vec<Point> = []
+    if from < values.len() {
+        for i in from..values.len() {
+            if values[i] is .Some(v) {
+                points.push(Point { i, value: v })
+            }
+        }
+    }
+    if points.len() == 0 { return .None }
+    let first_idx: u64 = 0
+    let last_idx: u64 = points.len() - 1
+    let min_idx: u64 = 0
+    let max_idx: u64 = 0
+    let sum_i: f64 = 0.0
+    let sum_v: f64 = 0.0
+    for k in 0..points.len() {
+        if points[k].value < points[min_idx].value { min_idx = k }
+        if points[k].value > points[max_idx].value { max_idx = k }
+        sum_i += points[k].i.to_f64()
+        sum_v += points[k].value
+    }
+    let nf: f64 = points.len().to_f64()
+    let mean_i: f64 = sum_i / nf
+    let mean_v: f64 = sum_v / nf
+    let spread: f64 = 0.0
+    let cov: f64 = 0.0
+    for k in 0..points.len() {
+        let di: f64 = points[k].i.to_f64() - mean_i
+        spread += di * di
+        cov += di * (points[k].value - mean_v)
+    }
+    let slope: Option<f64> = if spread == 0.0 { .None } else { .Some(cov / spread) }
+    .Some(Facts {
+        values: points.len(),
+        start: Dated { date: dates[points[first_idx].i].clone(), value: points[first_idx].value },
+        end: Dated { date: dates[points[last_idx].i].clone(), value: points[last_idx].value },
+        change: points[last_idx].value - points[first_idx].value,
+        min: Dated { date: dates[points[min_idx].i].clone(), value: points[min_idx].value },
+        max: Dated { date: dates[points[max_idx].i].clone(), value: points[max_idx].value },
+        slope,
+    })
+}
+
+priv fn crossings_of(dates: [str], a: [Option<f64>], b_line: Option<Vec<Option<f64>>>, b_level: f64, from: u64) -> CrossingsRaw {
+    let crossings: Vec<Crossing> = []
+    let since: Option<str> = .None
+    let side: i64 = 0
+    for i in 0..a.len() {
+        let x: f64 = if a[i] is .Some(v) { v } else { continue }
+        let y: f64 = if b_line is .Some(bl) {
+            if i < bl.len() && bl[i] is .Some(v) { v } else { continue }
+        } else {
+            b_level
+        }
+        if i >= from && since is .None {
+            since = .Some(dates[i].clone())
+        }
+        if x == y { continue }
+        let now: i64 = if x > y { 1 } else { -1 }
+        if side != 0 && now != side && i >= from {
+            let dir: str = if now > 0 { "above".clone() } else { "below".clone() }
+            crossings.push(Crossing { date: dates[i].clone(), direction: dir })
+        }
+        side = now
+    }
+    let end_side: Option<str> = if side > 0 { .Some("above".clone()) } else if side < 0 { .Some("below".clone()) } else { .None }
+    CrossingsRaw { since, side: end_side, crossings }
+}
+
+priv fn latest_of(dates: [str], values: [Option<f64>]) -> Option<Dated> {
+    let i: u64 = values.len()
+    while i > 0 {
+        i -= 1
+        if values[i] is .Some(v) {
+            return .Some(Dated { date: dates[i].clone(), value: v })
+        }
+    }
+    .None
+}
+
+// Indicator dispatch -----------------------------------------------------------------------------
+
+priv fn default_periods(name: str) -> Vec<u64> {
+    if name == "sma" { return [50, 200] }
+    if name == "ema" { return [20] }
+    if name == "rsi" { return [14] }
+    if name == "macd" { return [12, 26, 9] }
+    if name == "bollinger" { return [20] }
+    if name == "atr" { return [14] }
+    if name == "adx" { return [14] }
+    if name == "stochastic" { return [14, 3] }
+    if name == "roc" { return [20] }
+    []
+}
+
+priv fn period_names(name: str) -> str {
+    if name == "sma" || name == "ema" { return "1 or 2 lengths (a fast and a slow line)".clone() }
+    if name == "rsi" || name == "atr" || name == "adx" { return "length".clone() }
+    if name == "macd" { return "fast, slow and signal lengths".clone() }
+    if name == "bollinger" { return "length (bands 2 standard deviations wide)".clone() }
+    if name == "stochastic" { return "%K length and smoothing".clone() }
+    if name == "roc" { return "sessions".clone() }
+    "".clone()
+}
+
+priv fn valid_period_count(name: str, count: u64) -> bool {
+    if name == "sma" || name == "ema" { return count == 1 || count == 2 }
+    if name == "macd" { return count == 3 }
+    if name == "stochastic" { return count == 2 }
+    if name == "rsi" || name == "bollinger" || name == "atr" || name == "adx" || name == "roc" { return count == 1 }
+    false
+}
+
+priv fn upper_name(name: str) -> str {
+    if name == "sma" { return "SMA".clone() }
+    if name == "ema" { return "EMA".clone() }
+    if name == "rsi" { return "RSI".clone() }
+    if name == "macd" { return "MACD".clone() }
+    if name == "bollinger" { return "BOLLINGER".clone() }
+    if name == "atr" { return "ATR".clone() }
+    if name == "adx" { return "ADX".clone() }
+    if name == "stochastic" { return "STOCHASTIC".clone() }
+    if name == "roc" { return "ROC".clone() }
+    name.clone()
+}
+
+priv fn join_u64(xs: [u64], sep: str) -> str {
+    let parts: Vec<str> = []
+    for x in xs { parts.push("$x") }
+    std.text.join(parts, sep)
+}
+
+priv fn build_indicator(bars: Bars, name: str, periods: [u64]) -> BuiltIndicator fails { Error } {
+    if !valid_period_count(name, periods.len()) {
+        fail Error { message: "$name takes ${period_names(name)}; ${periods.len()} given" }
+    }
+    let n: u64 = if periods.len() > 0 { periods[0] } else { 0 }
+    let m: u64 = if periods.len() > 1 { periods[1] } else { 0 }
+    let s: u64 = if periods.len() > 2 { periods[2] } else { 0 }
+    let is_ranged: bool = name == "atr" || name == "adx" || name == "stochastic"
+    let highs: Vec<f64> = []
+    let lows: Vec<f64> = []
+    if is_ranged {
+        let unranged: u64 = 0
+        for i in 0..bars.closes.len() {
+            if bars.highs[i] is .None || bars.lows[i] is .None {
+                unranged += 1
+            } else {
+                highs.push(bars.highs[i] ?? 0.0)
+                lows.push(bars.lows[i] ?? 0.0)
+            }
+        }
+        if unranged > 0 {
+            fail Error { message: "$name needs the high and low of every session; the source does not give them for $unranged of ${bars.closes.len()}" }
+        }
+    }
+    let closes_opt: Vec<Option<f64>> = to_opt_vec(bars.closes)
+    let p_joined: str = join_u64(periods, ", ")
+    if name == "sma" || name == "ema" {
+        if periods.len() == 2 && n >= m {
+            fail Error { message: "$name takes a fast length below the slow one; $n and $m given" }
+        }
+        let word: str = upper_name(name)
+        let lines: Vec<ComputedLine> = []
+        let kinds: Vec<CrossingKind> = []
+        let max_p: u64 = 0
+        for p in periods {
+            if p > max_p { max_p = p }
+            let vals: Vec<Option<f64>> = if name == "sma" { sma(bars.closes, p) } else { ema(bars.closes, p, if p > 0 { p - 1 } else { 0 }) }
+            let lbl: str = "$word $p"
+            lines.push(ComputedLine { column: "${name}_$p", label: lbl.clone(), weight: "lead".clone(), values: vals.clone() })
+            kinds.push(CrossingKind { kind: "close vs $lbl", a: closes_opt.clone(), b_line: .Some(vals), b_level: 0.0, above: "above".clone(), below: "below".clone() })
+        }
+        if lines.len() == 2 {
+            let golden: bool = name == "sma" && n == 50 && m == 200
+            let suffix: str = if golden { " (golden and death crosses)".clone() } else { "".clone() }
+            kinds.push(CrossingKind {
+                kind: "${lines[0].label} vs ${lines[1].label}$suffix",
+                a: lines[0].values.clone(),
+                b_line: .Some(lines[1].values.clone()),
+                b_level: 0.0,
+                above: if golden { "golden cross".clone() } else { "above".clone() },
+                below: if golden { "death cross".clone() } else { "below".clone() },
+            })
+        }
+        let def: str = if name == "sma" {
+            "simple moving average: the mean of the last n closes".clone()
+        } else {
+            "exponential moving average of closes: alpha 2 / (n + 1), seeded with the simple mean of the first n closes (TA-Lib)".clone()
+        }
+        return BuiltIndicator { label: "$word($p_joined)", definition: def, needs: max_p, lines, kinds }
+    }
+    if name == "rsi" {
+        let vals: Vec<Option<f64>> = rsi(bars.closes, n)
+        return BuiltIndicator {
+            label: "RSI($n)",
+            definition: "Wilder's relative strength index: 100 x average gain / (average gain + average loss) of the changes between closes, each average seeded with the plain mean of the first $n changes, then smoothed with alpha 1/$n (TA-Lib); 0 to 100, 70 and 30 the customary thresholds",
+            needs: n + 1,
+            lines: [ComputedLine { column: "rsi_$n", label: "RSI $n", weight: "lead".clone(), values: vals.clone() }],
+            kinds: [
+                CrossingKind { kind: "RSI vs 70".clone(), a: vals.clone(), b_line: .None, b_level: 70.0, above: "into above 70".clone(), below: "back below 70".clone() },
+                CrossingKind { kind: "RSI vs 30".clone(), a: vals, b_line: .None, b_level: 30.0, above: "back above 30".clone(), below: "into below 30".clone() },
+            ],
+        }
+    }
+    if name == "macd" {
+        if n >= m { fail Error { message: "macd takes a fast length below the slow one; $n and $m given" } }
+        let res: MacdLines = macd(bars.closes, n, m, s)
+        let suffix: str = join_u64(periods, "_")
+        return BuiltIndicator {
+            label: "MACD($p_joined)",
+            definition: "Appel's MACD: EMA $n of closes minus EMA $m (both starting on the slow one's first session, TA-Lib); the signal is the EMA $s of the line; the histogram is the line minus the signal; in price units",
+            needs: m + s - 1,
+            lines: [
+                ComputedLine { column: "macd_$suffix", label: "MACD line".clone(), weight: "lead".clone(), values: res.line.clone() },
+                ComputedLine { column: "macd_signal_$suffix", label: "signal".clone(), weight: "latest".clone(), values: res.signal.clone() },
+                ComputedLine { column: "macd_histogram_$suffix", label: "histogram".clone(), weight: "lead".clone(), values: res.histogram },
+            ],
+            kinds: [
+                CrossingKind { kind: "MACD vs signal".clone(), a: res.line.clone(), b_line: .Some(res.signal), b_level: 0.0, above: "above".clone(), below: "below".clone() },
+                CrossingKind { kind: "MACD vs zero".clone(), a: res.line, b_line: .None, b_level: 0.0, above: "above".clone(), below: "below".clone() },
+            ],
+        }
+    }
+    if name == "bollinger" {
+        let bands: BollingerLines = bollinger(bars.closes, n, 2.0)
+        return BuiltIndicator {
+            label: "BOLLINGER($n)",
+            definition: "Bollinger bands: the simple mean of the last $n closes, 2 population standard deviations above and below (TA-Lib); %B places the close between the bands (0 at the lower, 1 at the upper); bandwidth is the bands' distance apart as a percent of the middle",
+            needs: n,
+            lines: [
+                ComputedLine { column: "bb_upper_$n", label: "upper".clone(), weight: "latest".clone(), values: bands.upper.clone() },
+                ComputedLine { column: "bb_middle_$n", label: "middle".clone(), weight: "latest".clone(), values: bands.middle },
+                ComputedLine { column: "bb_lower_$n", label: "lower".clone(), weight: "latest".clone(), values: bands.lower.clone() },
+                ComputedLine { column: "bb_percent_b_$n", label: "%B".clone(), weight: "lead".clone(), values: bands.percent_b },
+                ComputedLine { column: "bb_bandwidth_$n", label: "bandwidth %".clone(), weight: "lead".clone(), values: bands.bandwidth },
+            ],
+            kinds: [
+                CrossingKind { kind: "close vs upper band".clone(), a: closes_opt.clone(), b_line: .Some(bands.upper), b_level: 0.0, above: "outside above".clone(), below: "back inside".clone() },
+                CrossingKind { kind: "close vs lower band".clone(), a: closes_opt, b_line: .Some(bands.lower), b_level: 0.0, above: "back inside".clone(), below: "outside below".clone() },
+            ],
+        }
+    }
+    if name == "atr" {
+        let vals: Vec<Option<f64>> = atr(highs, lows, bars.closes, n)
+        return BuiltIndicator {
+            label: "ATR($n)",
+            definition: "Wilder's average true range: the true range (the largest of high - low, |high - prior close| and |low - prior close|) smoothed with alpha 1/$n, seeded with the mean of the first $n (TA-Lib); in price units",
+            needs: n + 1,
+            lines: [ComputedLine { column: "atr_$n", label: "ATR $n", weight: "lead".clone(), values: vals }],
+            kinds: [],
+        }
+    }
+    if name == "adx" {
+        let res: AdxLines = adx(highs, lows, bars.closes, n)
+        return BuiltIndicator {
+            label: "ADX($n)",
+            definition: "Wilder's directional movement: +DI and -DI are the smoothed upward and downward moves as a percent of the smoothed true range; ADX is the smoothed 100 |+DI - -DI| / (+DI + -DI); Wilder's smoothing over $n, as TA-Lib seeds it; ADX above 25 customarily reads as a trend",
+            needs: 2 * n,
+            lines: [
+                ComputedLine { column: "adx_$n", label: "ADX $n", weight: "lead".clone(), values: res.adx.clone() },
+                ComputedLine { column: "plus_di_$n", label: "+DI".clone(), weight: "facts".clone(), values: res.plus },
+                ComputedLine { column: "minus_di_$n", label: "-DI".clone(), weight: "facts".clone(), values: res.minus },
+            ],
+            kinds: [CrossingKind { kind: "ADX vs 25".clone(), a: res.adx, b_line: .None, b_level: 25.0, above: "above".clone(), below: "below".clone() }],
+        }
+    }
+    if name == "stochastic" {
+        let res: StochLines = stochastic(highs, lows, bars.closes, n, m)
+        return BuiltIndicator {
+            label: "STOCHASTIC($n, $m)",
+            definition: "Lane's slow stochastic: where the close sits in the high-low range of the last $n sessions (0 at the low, 100 at the high), %K its simple mean over $m, %D the simple mean of %K over $m (TA-Lib STOCH); 80 and 20 the customary thresholds",
+            needs: n + 2 * (m - 1),
+            lines: [
+                ComputedLine { column: "stoch_k_${n}_$m", label: "%K".clone(), weight: "lead".clone(), values: res.k },
+                ComputedLine { column: "stoch_d_${n}_$m", label: "%D".clone(), weight: "facts".clone(), values: res.d },
+            ],
+            kinds: [],
+        }
+    }
+    if name == "roc" {
+        let vals: Vec<Option<f64>> = roc(bars.closes, n)
+        return BuiltIndicator {
+            label: "ROC($n)",
+            definition: "rate of change: the percent change of the close over $n sessions, 100 (close / close $n sessions earlier - 1)",
+            needs: n + 1,
+            lines: [ComputedLine { column: "roc_$n", label: "ROC $n", weight: "lead".clone(), values: vals }],
+            kinds: [],
+        }
+    }
+    fail Error { message: "unknown indicator: $name" }
+}
+
+/// The indicators asked, their columns aligned with the bars' dates, and facts from session `from` on.
+pub fn indicators_of(bars: Bars, requests: [IndicatorRequest], from: u64) -> IndicatorsOutput {
+    let columns: Map<str, Vec<Option<f64>>> = Map.new()
+    let seen: Set<str> = Set.new()
+    let results: Vec<IndicatorEntry> = []
+    for req in requests {
+        let periods: Vec<u64> = if req.periods is .Some(ps) { ps.clone() } else { default_periods(req.name) }
+        let label: str = "${upper_name(req.name)}(${join_u64(periods, ", ")})"
+        if seen.contains(label) { continue }
+        seen.insert(label.clone())
+        let built_opt: Option<BuiltIndicator> = .None
+        let err_opt: Option<str> = .None
+        try {
+            built_opt = .Some(build_indicator(bars.clone(), req.name, periods.clone())?)
+        } catch {
+            Error { message } => err_opt = .Some(message)
+        }
+        if err_opt is .Some(msg) {
+            results.push(IndicatorEntry { label, error: .Some(msg) })
+            continue
+        }
+        let .Some(built) = built_opt else { continue }
+        if bars.closes.len() < built.needs {
+            results.push(IndicatorEntry {
+                label: built.label,
+                error: .Some("${built.label} needs ${built.needs} sessions for its first value; the series has ${bars.closes.len()}"),
+            })
+            continue
+        }
+        let lines_out: Vec<Line> = []
+        for line in built.lines {
+            columns.insert(line.column.clone(), line.values.clone())
+            let f: Option<Facts> = if line.weight == "latest" { .None } else { facts_of(bars.dates, line.values, from) }
+            lines_out.push(Line {
+                column: line.column.clone(),
+                label: line.label.clone(),
+                weight: line.weight.clone(),
+                latest: latest_of(bars.dates, line.values),
+                facts: f,
+            })
+        }
+        let crossings_out: Vec<Crossings> = []
+        for kind in built.kinds {
+            let raw: CrossingsRaw = crossings_of(bars.dates, kind.a, kind.b_line, kind.b_level, from)
+            let events: Vec<CrossingEvent> = []
+            let k: u64 = raw.crossings.len()
+            while k > 0 {
+                k -= 1
+                let ev: str = if raw.crossings[k].direction == "above" { kind.above.clone() } else { kind.below.clone() }
+                events.push(CrossingEvent { date: raw.crossings[k].date.clone(), event: ev })
+            }
+            crossings_out.push(Crossings {
+                kind: kind.kind.clone(),
+                since: raw.since,
+                side: raw.side,
+                total: events.len(),
+                events,
+            })
+        }
+        results.push(IndicatorEntry {
+            label: built.label,
+            name: .Some(req.name.clone()),
+            periods: .Some(periods),
+            definition: .Some(built.definition),
+            needs: .Some(built.needs),
+            lines: .Some(lines_out),
+            crossings: .Some(crossings_out),
+        })
+    }
+    IndicatorsOutput { columns, results }
+}
+
+test "sma and rsi basics" {
+    let dates: Vec<str> = ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+    let closes: Vec<f64> = [10.0, 11.0, 12.0, 11.0, 13.0]
+    let highs: Vec<Option<f64>> = [.Some(10.5), .Some(11.5), .Some(12.5), .Some(11.5), .Some(13.5)]
+    let lows: Vec<Option<f64>> = [.Some(9.5), .Some(10.5), .Some(11.5), .Some(10.5), .Some(12.5)]
+    let bars = Bars { dates, highs, lows, closes }
+    let out = indicators_of(bars, [
+        IndicatorRequest { name: "sma", periods: .Some([3]) },
+        IndicatorRequest { name: "rsi", periods: .Some([2]) },
+        IndicatorRequest { name: "atr", periods: .Some([2]) },
+    ], 0)
+    assert out.results.len() == 3
+    let sma_col = out.columns.get("sma_3")?
+    assert sma_col[0] is .None
+    assert (sma_col[2] ?? 0.0) == 11.0
+    let rsi_col = out.columns.get("rsi_2")?
+    assert (rsi_col[2] ?? 0.0) == 100.0
+}

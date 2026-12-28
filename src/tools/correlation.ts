@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /** Correlation between series, given or referenced, aligned on their dates. */
 import { z } from "zod";
-import { correlate } from "../compute/correlation.js";
+import { correlate } from "../compute/backend.js";
 import type { Series } from "../compute/series.js";
 import { NAME_CHARS, referenceTo } from "./references.js";
 import { basisNotes, labelOf, type Prepared, prepare } from "./series.js";
@@ -64,7 +64,7 @@ export function correlationTool() {
     label: ({ series, of }) => `${series.map((one) => labelOf(one)).join(", ")} (${of})`,
     async run({ series, of }) {
       const read = series.map((one) => seriesOf(one, of));
-      const correlated = correlate(read, of);
+      const correlated = await correlate(read, of);
       if ("error" in correlated) throw new ToolRefusalError(`correlation: ${correlated.error}`);
       const sources = read.flatMap((one) => (one.prepared ? [one.prepared] : []));
       const result = {
