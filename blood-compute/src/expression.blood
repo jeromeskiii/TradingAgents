@@ -1,0 +1,580 @@
+/// Safe recursive-descent arithmetic evaluator over numbers and series.
+/// Ported from src/compute/expression.ts.
+namespace ta.compute
+
+@derive(std.Json)
+pub struct EvaluateRequest {
+    pub expression: str
+    pub scalars: Map<str, f64> = Map.new()
+    pub series: Map<str, Vec<Option<f64>>> = Map.new()
+}
+
+@derive(std.Json)
+pub struct EvaluateResult {
+    @std.Json(omit_empty: true)
+    pub scalar: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    pub series: Option<Vec<Option<f64>>> = .None
+}
+
+pub enum ExprValue {
+    Scalar(f64)
+    Series(Vec<Option<f64>>, str)
+}
+
+priv enum Token {
+    Number(f64)
+    Name(str)
+    Op(str)
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+priv fn is_op(b: u8) -> bool {
+    b == 43u8 || b == 45u8 || b == 42u8 || b == 47u8 || b == 94u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 44u8 || b == 58u8
+}
+
+priv fn slice_str(text: str, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end { b.push_byte(text.byte(i)) }
+    b.to_str() ?? ""
+}
+
+priv fn tokenize(text: str) -> Vec<Token> fails { Error } {
+    let tokens: Vec<Token> = []
+    let n: u64 = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_space(text.byte(i)) { i += 1 }
+        if i >= n { break }
+        let c: u8 = text.byte(i)
+        if is_digit(c) || (c == 46u8 && i + 1 < n && is_digit(text.byte(i + 1))) {
+            let start: u64 = i
+            if c == 46u8 {
+                i += 1
+                while i < n && is_digit(text.byte(i)) { i += 1 }
+            } else {
+                while i < n && is_digit(text.byte(i)) { i += 1 }
+                if i < n && text.byte(i) == 46u8 {
+                    i += 1
+                    while i < n && is_digit(text.byte(i)) { i += 1 }
+                }
+            }
+            if i < n && (text.byte(i) == 101u8 || text.byte(i) == 69u8) {
+                let exp_pos: u64 = i
+                i += 1
+                if i < n && (text.byte(i) == 43u8 || text.byte(i) == 45u8) { i += 1 }
+                let digits_start: u64 = i
+                while i < n && is_digit(text.byte(i)) { i += 1 }
+                if i == digits_start { i = exp_pos }
+            }
+            let raw: str = slice_str(text, start, i)
+            let val: f64 = std.num.parse_f64(raw) catch { _ => fail Error { message: "cannot read \"$raw\"" } }
+            tokens.push(.Number(val))
+            continue
+        }
+        if is_ident_start(c) {
+            let start: u64 = i
+            i += 1
+            while i < n && is_ident_cont(text.byte(i)) { i += 1 }
+            tokens.push(.Name(slice_str(text, start, i)))
+            continue
+        }
+        if is_op(c) {
+            tokens.push(.Op(slice_str(text, i, i + 1)))
+            i += 1
+            continue
+        }
+        let bad: str = slice_str(text, i, i + 1)
+        fail Error { message: "unexpected \"$bad\"" }
+    }
+    tokens
+}
+
+priv struct Parser {
+    priv tokens: Vec<Token>
+    priv at: u64
+    priv scalars: Map<str, f64>
+    priv series: Map<str, Vec<Option<f64>>>
+}
+
+priv fn peek_op(p: Parser, op: str) -> bool {
+    if p.at >= p.tokens.len() { return false }
+    if p.tokens[p.at] is .Op(v) { return v == op }
+    false
+}
+
+priv fn next_tok(mut p: Parser) -> Token fails { Error } {
+    if p.at >= p.tokens.len() {
+        fail Error { message: "the end of the expression came too soon" }
+    }
+    let tok: Token = p.tokens[p.at].clone()
+    p.at += 1
+    tok
+}
+
+priv fn expect_op(mut p: Parser, op: str) -> () fails { Error } {
+    let tok: Token = next_tok(mut p)?
+    if tok is .Op(v) {
+        if v == op { return () }
+        fail Error { message: "expected \"$op\", found \"$v\"" }
+    }
+    if tok is .Name(v) {
+        fail Error { message: "expected \"$op\", found \"$v\"" }
+    }
+    if tok is .Number(v) {
+        fail Error { message: "expected \"$op\", found \"$v\"" }
+    }
+}
+
+priv fn finite_val(value: f64) -> f64 fails { Error } {
+    if !value.is_finite() {
+        fail Error { message: "the result is not a finite number" }
+    }
+    value
+}
+
+priv fn as_scalar(value: ExprValue, op: str) -> f64 fails { Error } {
+    if value is .Scalar(x) { return x }
+    if value is .Series(items, name) {
+        let lbl: str = if name.is_empty() { "a value".clone() } else { name.clone() }
+        fail Error { message: "$lbl is a series of ${items.len()} values and cannot take \"$op\": use sum, mean, last or an index such as [0]" }
+    }
+    0.0
+}
+
+priv fn is_integer(x: f64) -> bool {
+    x.is_finite() && x.floor() == x
+}
+
+priv fn indexed(value: ExprValue, index: f64) -> f64 fails { Error } {
+    if value is .Scalar(x) {
+        fail Error { message: "$x is one number, not a series to index" }
+    }
+    if value is .Series(items, name) {
+        let lbl: str = if name.is_empty() { "the series".clone() } else { name.clone() }
+        let len_i: i64 = items.len().to_i64()
+        if !is_integer(index) {
+            fail Error { message: "index $index is outside $lbl (${items.len()} values)" }
+        }
+        let idx_i: i64 = index.to_i64()
+        let at: i64 = if idx_i < 0 { len_i + idx_i } else { idx_i }
+        if at < 0 || at >= len_i {
+            fail Error { message: "index $idx_i is outside $lbl (${items.len()} values)" }
+        }
+        let .Some(v) = items[at.to_u64()] else {
+            fail Error { message: "$lbl[$idx_i] has no value" }
+        }
+        return v
+    }
+    0.0
+}
+
+priv fn sliced(value: ExprValue, start: Option<f64>, end: Option<f64>) -> ExprValue fails { Error } {
+    if value is .Scalar(x) {
+        fail Error { message: "$x is one number, not a series to slice" }
+    }
+    if value is .Series(items, name) {
+        if start is .Some(s) {
+            if !is_integer(s) { fail Error { message: "a slice's bounds are whole numbers, not $s" } }
+        }
+        if end is .Some(e) {
+            if !is_integer(e) { fail Error { message: "a slice's bounds are whole numbers, not $e" } }
+        }
+        let len_i: i64 = items.len().to_i64()
+        let s_idx: i64 = if start is .Some(s) {
+            let si: i64 = s.to_i64()
+            if si < 0 { std.num.max(0i64, len_i + si) } else { std.num.min(len_i, si) }
+        } else { 0i64 }
+        let e_idx: i64 = if end is .Some(e) {
+            let ei: i64 = e.to_i64()
+            if ei < 0 { std.num.max(0i64, len_i + ei) } else { std.num.min(len_i, ei) }
+        } else { len_i }
+        let part: Vec<Option<f64>> = []
+        if s_idx < e_idx {
+            for i in s_idx.to_u64()..e_idx.to_u64() {
+                part.push(items[i])
+            }
+        }
+        let s_text: str = if start is .Some(s) { "${s.to_i64()}" } else { "".clone() }
+        let e_text: str = if end is .Some(e) { "${e.to_i64()}" } else { "".clone() }
+        let lbl: str = if name.is_empty() { "the series".clone() } else { name.clone() }
+        if part.len() == 0 {
+            fail Error { message: "the slice [$s_text:$e_text] of $lbl (${items.len()} values) is empty" }
+        }
+        return .Series(part, "$lbl[$s_text:$e_text]")
+    }
+    .Scalar(0.0)
+}
+
+priv fn scalars_args(name: str, args: [ExprValue], least: u64, most: u64) -> Vec<f64> fails { Error } {
+    if args.len() < least || args.len() > most {
+        let count: str = if least == most { "$least" } else { "$least to $most" }
+        fail Error { message: "$name takes $count values" }
+    }
+    let out: Vec<f64> = []
+    for a in args { out.push(as_scalar(a, name)?) }
+    out
+}
+
+priv fn flat_args(name: str, args: [ExprValue]) -> Vec<f64> fails { Error } {
+    let xs: Vec<f64> = []
+    for a in args {
+        if a is .Scalar(x) {
+            xs.push(x)
+        } else if a is .Series(items, _) {
+            for item in items {
+                if item is .Some(v) { xs.push(v) }
+            }
+        }
+    }
+    if xs.len() == 0 {
+        fail Error { message: "$name needs at least one value" }
+    }
+    xs
+}
+
+priv fn series_arg(name: str, args: [ExprValue]) -> Vec<f64> fails { Error } {
+    if args.len() != 1 {
+        fail Error { message: "$name takes one series with values" }
+    }
+    let present: Vec<f64> = []
+    if args[0] is .Series(items, _) {
+        for item in items {
+            if item is .Some(v) { present.push(v) }
+        }
+    }
+    if present.len() == 0 {
+        fail Error { message: "$name takes one series with values" }
+    }
+    present
+}
+
+priv fn expr_sample_variance(xs: [f64]) -> f64 {
+    let all_same: bool = true
+    for x in xs {
+        if x != xs[0] { all_same = false; break }
+    }
+    if all_same { return 0.0 }
+    let m: f64 = mean(xs)
+    let sum_sq: f64 = 0.0
+    for x in xs {
+        let d: f64 = x - m
+        sum_sq += d * d
+    }
+    sum_sq / (xs.len() - 1).to_f64()
+}
+
+priv fn expr_quantile(xs: [f64], q: f64) -> f64 {
+    let sorted: Vec<f64> = []
+    for x in xs { sorted.push(x) }
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let at: f64 = q * (sorted.len() - 1).to_f64()
+    let below: u64 = at.floor().to_u64()
+    let low: f64 = sorted[below]
+    let hi_idx: u64 = std.num.min(below + 1, sorted.len() - 1)
+    let high: f64 = sorted[hi_idx]
+    low + (high - low) * (at - below.to_f64())
+}
+
+priv fn standardized_sum(xs: [f64], power: f64) -> f64 fails { Error } {
+    let sd: f64 = expr_sample_variance(xs).sqrt()
+    if sd == 0.0 {
+        fail Error { message: "the values do not vary, so their shape is not defined" }
+    }
+    let m: f64 = mean(xs)
+    let sum: f64 = 0.0
+    for x in xs {
+        sum += ((x - m) / sd).pow(power)
+    }
+    sum
+}
+
+priv fn call_fn(name: str, args: [ExprValue]) -> f64 fails { Error } {
+    if name == "abs" { let xs = scalars_args("function", args, 1, 1)?; return xs[0].abs() }
+    if name == "sqrt" { let xs = scalars_args("function", args, 1, 1)?; return xs[0].sqrt() }
+    if name == "ln" { let xs = scalars_args("function", args, 1, 1)?; return xs[0].ln() }
+    if name == "log" { let xs = scalars_args("function", args, 1, 1)?; return xs[0].log10() }
+    if name == "exp" { let xs = scalars_args("function", args, 1, 1)?; return xs[0].exp() }
+    if name == "round" {
+        let xs = scalars_args("round", args, 1, 2)?
+        let digits: f64 = if xs.len() == 2 { xs[1] } else { 0.0 }
+        let scale: f64 = 10.0f64.pow(digits)
+        return (xs[0] * scale + 0.5).floor() / scale
+    }
+    if name == "pct_change" {
+        let xs = scalars_args("pct_change", args, 2, 2)?
+        if xs[0] == 0.0 { fail Error { message: "pct_change: division by zero (the first value is 0)" } }
+        return (xs[1] / xs[0] - 1.0) * 100.0
+    }
+    if name == "min" {
+        let xs = flat_args("min", args)?
+        let best: f64 = xs[0]
+        for x in xs { if x < best { best = x } }
+        return best
+    }
+    if name == "max" {
+        let xs = flat_args("max", args)?
+        let best: f64 = xs[0]
+        for x in xs { if x > best { best = x } }
+        return best
+    }
+    if name == "sum" {
+        let xs = flat_args("sum", args)?
+        let total: f64 = 0.0
+        for x in xs { total += x }
+        return total
+    }
+    if name == "mean" {
+        let xs = flat_args("mean", args)?
+        return mean(xs)
+    }
+    if name == "stdev" {
+        let xs = flat_args("stdev", args)?
+        if xs.len() < 2 { fail Error { message: "stdev needs at least 2 values" } }
+        return expr_sample_variance(xs).sqrt()
+    }
+    if name == "var" {
+        let xs = flat_args("var", args)?
+        if xs.len() < 2 { fail Error { message: "var needs at least 2 values" } }
+        return expr_sample_variance(xs)
+    }
+    if name == "median" {
+        let xs = flat_args("median", args)?
+        return expr_quantile(xs, 0.5)
+    }
+    if name == "percentile" {
+        if args.len() < 2 {
+            fail Error { message: "percentile takes the values and then p, such as percentile(closes, 90)" }
+        }
+        let last: ExprValue = args[args.len() - 1].clone()
+        let p_val: f64 = if last is .Scalar(v) { v } else {
+            fail Error { message: "percentile takes the values and then p, such as percentile(closes, 90)" }
+        }
+        if p_val < 0.0 || p_val > 100.0 {
+            fail Error { message: "percentile: p is from 0 to 100, not $p_val" }
+        }
+        let head: Vec<ExprValue> = []
+        for i in 0..(args.len() - 1) { head.push(args[i].clone()) }
+        let xs = flat_args("percentile", head)?
+        return expr_quantile(xs, p_val / 100.0)
+    }
+    if name == "skew" {
+        let xs = flat_args("skew", args)?
+        let n: u64 = xs.len()
+        if n < 3 { fail Error { message: "skew needs at least 3 values" } }
+        let nf: f64 = n.to_f64()
+        return (nf / ((nf - 1.0) * (nf - 2.0))) * standardized_sum(xs, 3.0)?
+    }
+    if name == "kurt" {
+        let xs = flat_args("kurt", args)?
+        let n: u64 = xs.len()
+        if n < 4 { fail Error { message: "kurt needs at least 4 values" } }
+        let nf: f64 = n.to_f64()
+        return ((nf * (nf + 1.0)) / ((nf - 1.0) * (nf - 2.0) * (nf - 3.0))) * standardized_sum(xs, 4.0)? - (3.0 * (nf - 1.0) * (nf - 1.0)) / ((nf - 2.0) * (nf - 3.0))
+    }
+    if name == "count" {
+        let xs = flat_args("count", args)?
+        return xs.len().to_f64()
+    }
+    if name == "first" {
+        let xs = series_arg("first", args)?
+        return xs[0]
+    }
+    if name == "last" {
+        let xs = series_arg("last", args)?
+        return xs[xs.len() - 1]
+    }
+    fail Error { message: "there is no function named $name; there are abs, sqrt, ln, log, exp, round, pct_change, min, max, sum, mean, stdev, var, median, percentile, skew, kurt, count, first, last" }
+}
+
+priv fn parse_expr(mut p: Parser) -> ExprValue fails { Error } {
+    let left: ExprValue = parse_term(mut p)?
+    while peek_op(p, "+") || peek_op(p, "-") {
+        let op_tok: Token = next_tok(mut p)?
+        let op: str = if op_tok is .Op(s) { s } else { "".clone() }
+        let right: ExprValue = parse_term(mut p)?
+        let lv: f64 = as_scalar(left, op)?
+        let rv: f64 = as_scalar(right, op)?
+        left = if op == "+" { .Scalar(lv + rv) } else { .Scalar(lv - rv) }
+    }
+    left
+}
+
+priv fn parse_term(mut p: Parser) -> ExprValue fails { Error } {
+    let left: ExprValue = parse_unary(mut p)?
+    while peek_op(p, "*") || peek_op(p, "/") {
+        let op_tok: Token = next_tok(mut p)?
+        let op: str = if op_tok is .Op(s) { s } else { "".clone() }
+        let right: ExprValue = parse_unary(mut p)?
+        if op == "*" {
+            left = .Scalar(as_scalar(left, "*")? * as_scalar(right, "*")?)
+        } else {
+            let divisor: f64 = as_scalar(right, "/")?
+            if divisor == 0.0 { fail Error { message: "division by zero" } }
+            left = .Scalar(as_scalar(left, "/")? / divisor)
+        }
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser) -> ExprValue fails { Error } {
+    if peek_op(p, "-") {
+        next_tok(mut p)?
+        return .Scalar(-as_scalar(parse_unary(mut p)?, "-")?)
+    }
+    if peek_op(p, "+") {
+        next_tok(mut p)?
+        return .Scalar(as_scalar(parse_unary(mut p)?, "+")?)
+    }
+    parse_power(mut p)?
+}
+
+priv fn parse_power(mut p: Parser) -> ExprValue fails { Error } {
+    let base: ExprValue = parse_postfix(mut p)?
+    if !peek_op(p, "^") { return base }
+    next_tok(mut p)?
+    let exp_val: ExprValue = parse_unary(mut p)?
+    let res: f64 = as_scalar(base, "^")?.pow(as_scalar(exp_val, "^")?)
+    .Scalar(finite_val(res)?)
+}
+
+priv fn parse_postfix(mut p: Parser) -> ExprValue fails { Error } {
+    let val: ExprValue = parse_primary(mut p)?
+    while peek_op(p, "[") {
+        next_tok(mut p)?
+        let start: Option<f64> = if peek_op(p, ":") { .None } else { .Some(as_scalar(parse_expr(mut p)?, "[]")?) }
+        if !peek_op(p, ":") {
+            expect_op(mut p, "]")?
+            let s_val: f64 = start ?? 0.0
+            val = .Scalar(indexed(val, s_val)?)
+            continue
+        }
+        next_tok(mut p)?
+        let end: Option<f64> = if peek_op(p, "]") || peek_op(p, ":") { .None } else { .Some(as_scalar(parse_expr(mut p)?, "[]")?) }
+        if peek_op(p, ":") {
+            fail Error { message: "a slice takes a start and an end only, such as closes[-20:]; a step is not supported" }
+        }
+        expect_op(mut p, "]")?
+        val = sliced(val, start, end)?
+    }
+    val
+}
+
+priv fn parse_primary(mut p: Parser) -> ExprValue fails { Error } {
+    let tok: Token = next_tok(mut p)?
+    if tok is .Number(v) { return .Scalar(v) }
+    if tok is .Name(name) {
+        if peek_op(p, "(") {
+            next_tok(mut p)?
+            let args: Vec<ExprValue> = []
+            if !peek_op(p, ")") {
+                args.push(parse_expr(mut p)?)
+                while peek_op(p, ",") {
+                    next_tok(mut p)?
+                    args.push(parse_expr(mut p)?)
+                }
+            }
+            expect_op(mut p, ")")?
+            return .Scalar(finite_val(call_fn(name, args)?)?)
+        }
+        if p.scalars.lookup(name) is .Some(sv) {
+            return .Scalar(sv)
+        }
+        if p.series.lookup(name) is .Some(arr) {
+            return .Series(arr, name.clone())
+        }
+        let names: Vec<str> = []
+        for k in p.scalars.keys_view() { names.push(k.clone()) }
+        for k in p.series.keys_view() { names.push(k.clone()) }
+        if names.len() > 0 {
+            let joined: str = std.text.join(names, ", ")
+            fail Error { message: "there is no value named $name; the values are $joined" }
+        }
+        fail Error { message: "there is no value named $name" }
+    }
+    if tok is .Op(op) {
+        if op == "(" {
+            let val: ExprValue = parse_expr(mut p)?
+            expect_op(mut p, ")")?
+            return val
+        }
+        if op == "[" {
+            let items: Vec<Option<f64>> = []
+            if !peek_op(p, "]") {
+                let first: ExprValue = parse_expr(mut p)?
+                if first is .Scalar(x) {
+                    items.push(.Some(finite_val(x)?))
+                } else {
+                    fail Error { message: "a list's items are single numbers, such as [a / b, c / d]; for a series inside one, use sum, mean, last or an index" }
+                }
+                while peek_op(p, ",") {
+                    next_tok(mut p)?
+                    let item: ExprValue = parse_expr(mut p)?
+                    if item is .Scalar(x) {
+                        items.push(.Some(finite_val(x)?))
+                    } else {
+                        fail Error { message: "a list's items are single numbers, such as [a / b, c / d]; for a series inside one, use sum, mean, last or an index" }
+                    }
+                }
+            }
+            expect_op(mut p, "]")?
+            return .Series(items, "".clone())
+        }
+        fail Error { message: "unexpected \"$op\"" }
+    }
+    fail Error { message: "unexpected token" }
+}
+
+/// Evaluate `expression` over `scalars` and `series`.
+pub fn evaluate(req: EvaluateRequest) -> EvaluateResult fails { Error } {
+    let tokens: Vec<Token> = tokenize(req.expression)?
+    let parser: Parser = Parser {
+        tokens,
+        at: 0,
+        scalars: req.scalars.clone(),
+        series: req.series.clone(),
+    }
+    let val: ExprValue = parse_expr(mut parser)?
+    if parser.at < parser.tokens.len() {
+        let extra: Token = parser.tokens[parser.at].clone()
+        if extra is .Op(v) { fail Error { message: "unexpected \"$v\"" } }
+        if extra is .Name(v) { fail Error { message: "unexpected \"$v\"" } }
+        if extra is .Number(v) { fail Error { message: "unexpected \"$v\"" } }
+    }
+    if val is .Scalar(x) {
+        return EvaluateResult { scalar: .Some(finite_val(x)?) }
+    }
+    if val is .Series(items, _) {
+        return EvaluateResult { series: .Some(items) }
+    }
+    EvaluateResult {}
+}
+
+test "expression basics" {
+    let scalars: Map<str, f64> = Map.new()
+    scalars.insert("a".clone(), 10.0)
+    scalars.insert("b".clone(), 2.0)
+    let series: Map<str, Vec<Option<f64>>> = Map.new()
+    series.insert("closes".clone(), [.Some(100.0), .None, .Some(110.0), .Some(121.0)])
+    let r1 = evaluate(EvaluateRequest { expression: "a + b * 3 ^ 2", scalars: scalars.clone(), series: series.clone() })?
+    assert (r1.scalar ?? 0.0) == 28.0
+    let r2 = evaluate(EvaluateRequest { expression: "pct_change(closes[0], closes[-1])", scalars: scalars.clone(), series: series.clone() })?
+    assert ((r2.scalar ?? 0.0) - 21.0).abs() < 1e-9
+    let r3 = evaluate(EvaluateRequest { expression: "mean(closes[-2:])", scalars: scalars.clone(), series: series.clone() })?
+    assert ((r3.scalar ?? 0.0) - 115.5).abs() < 1e-9
+}

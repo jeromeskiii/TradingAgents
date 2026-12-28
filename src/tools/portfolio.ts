@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /** Risk of a portfolio of price series at given weights, from price_history results referenced whole. */
 import { z } from "zod";
-import { type PortfolioRisk, portfolioRiskOf } from "../compute/portfolio.js";
+import { portfolioRiskOf } from "../compute/backend.js";
+import type { PortfolioRisk } from "../compute/portfolio.js";
 import { PORTFOLIO } from "../contracts/limits.js";
 import { referenceTo } from "./references.js";
 import { relativeLines, riskLines } from "./risk.js";
@@ -56,7 +57,7 @@ export function portfolioRiskTool() {
           `the benchmark ${base.label} is quoted in ${base.currency} and the holdings in ${held}, so beta compares returns in different currencies`,
         );
       }
-      const result = portfolioRiskOf(prepared, {
+      const result = await portfolioRiskOf(prepared, {
         ...(base ? { benchmark: base } : {}),
         riskFreePct: risk_free_annual_pct,
       });

@@ -5,7 +5,8 @@
  * referenced whole ({"ref": "e7"}) or series given directly.
  */
 import { z } from "zod";
-import { type Relative, type Risk, relativeOf, riskOf } from "../compute/risk.js";
+import { relativeOf, riskOf } from "../compute/backend.js";
+import type { Relative, Risk } from "../compute/risk.js";
 import { hint } from "./preview.js";
 import { referenceTo } from "./references.js";
 import { basisNotes, labelOf, prepare, RISK_FREE, SERIES } from "./series.js";
@@ -57,12 +58,14 @@ export function returnsRiskTool() {
     label: ({ series }) => series.map((one) => labelOf(one)).join(", "),
     async run({ series, risk_free_annual_pct }) {
       const sources = series.map((one) => prepare(one));
-      const results = sources.map((prepared) => {
-        const risk = riskOf(prepared, risk_free_annual_pct);
-        return "error" in risk
-          ? { label: prepared.label, error: risk.error }
-          : { ...risk, sessions_per_year: prepared.perYear, notes: [...prepared.notes, ...risk.notes] };
-      });
+      const results = await Promise.all(
+        sources.map(async (prepared) => {
+          const risk = await riskOf(prepared, risk_free_annual_pct);
+          return "error" in risk
+            ? { label: prepared.label, error: risk.error }
+            : { ...risk, sessions_per_year: prepared.perYear, notes: [...prepared.notes, ...risk.notes] };
+        }),
+      );
       const to = latestComputed(results);
       return {
         payload: { risk_free_annual_pct, notes: basisNotes(sources), results },
@@ -118,11 +121,13 @@ export function betaTool() {
     async run({ benchmark, assets, risk_free_annual_pct }) {
       const base = prepare(benchmark);
       const sources = assets.map((one) => prepare(one));
-      const results = sources.map((asset) => {
-        const relative = relativeOf(asset, base, risk_free_annual_pct);
-        if ("error" in relative) return { label: asset.label, error: relative.error };
-        return { ...relative, notes: [...asset.notes, ...base.notes, ...relative.notes] };
-      });
+      const results = await Promise.all(
+        sources.map(async (asset) => {
+          const relative = await relativeOf(asset, base, risk_free_annual_pct);
+          if ("error" in relative) return { label: asset.label, error: relative.error };
+          return { ...relative, notes: [...asset.notes, ...base.notes, ...relative.notes] };
+        }),
+      );
       const to = latestComputed(results);
       return {
         payload: { risk_free_annual_pct, notes: basisNotes([...sources, base]), results },

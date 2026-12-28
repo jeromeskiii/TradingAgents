@@ -1,0 +1,142 @@
+/// Calendar arithmetic for ISO dates and report formatting helpers.
+namespace ta.compute
+
+priv const DAYS_PER_ERA: i64 = 146_097
+priv const EPOCH_SHIFT: i64 = 719_468
+
+priv fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if is_leap(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// Days since 1970-01-01 for a civil date (Hinnant's algorithm).
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = year - (if month <= 2 { 1 } else { 0 })
+    let era: i64 = y / 400
+    let yoe: i64 = y - era * 400
+    let mp: i64 = month + (if month > 2 { -3 } else { 9 })
+    let doy: i64 = (153 * mp + 2) / 5 + day - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * DAYS_PER_ERA + doe - EPOCH_SHIFT
+}
+
+/// Civil date (year, month, day) from days since 1970-01-01 (Hinnant's algorithm).
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z: i64 = days + EPOCH_SHIFT
+    let era: i64 = z / DAYS_PER_ERA
+    let doe: i64 = z - era * DAYS_PER_ERA
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = mp + (if mp < 10 { 3 } else { -9 })
+    (y + (if m <= 2 { 1 } else { 0 }), m, d)
+}
+
+/// Parse a strict YYYY-MM-DD date into days since 1970-01-01.
+pub fn parse_iso_days(s: str) -> i64 {
+    let year: i64 = std.num.parse_i64(s[0..4]) ?? 0
+    let month: i64 = std.num.parse_i64(s[5..7]) ?? 0
+    let day: i64 = std.num.parse_i64(s[8..10]) ?? 0
+    days_from_civil(year, month, day)
+}
+
+/// Format days since 1970-01-01 as YYYY-MM-DD.
+pub fn iso_of_days(days: i64) -> str {
+    let (y, m, d): (i64, i64, i64) = civil_from_days(days)
+    let out: str = ""
+    out.push_u64(y.to_u64())
+    out.push("-")
+    if m < 10 { out.push("0") }
+    out.push_u64(m.to_u64())
+    out.push("-")
+    if d < 10 { out.push("0") }
+    out.push_u64(d.to_u64())
+    out
+}
+
+/// Calendar days from one ISO date to another.
+pub fn days_between(from: str, to: str) -> i64 {
+    parse_iso_days(to) - parse_iso_days(from)
+}
+
+/// The date `months` months before `(year, month, day)`, clamping the day to the month's length.
+priv fn months_back(year: i64, month: i64, day: i64, months: i64) -> str {
+    let total: i64 = year * 12 + (month - 1) - months
+    let ny: i64 = total / 12
+    let nm: i64 = total % 12 + 1
+    let last: i64 = days_in_month(ny, nm)
+    let nd: i64 = std.num.min(day, last)
+    iso_of_days(days_from_civil(ny, nm, nd))
+}
+
+/// Windows ending at the last date: the first day each starts on (same as risk.ts windowStarts).
+pub fn window_starts(to: str) -> Vec<(str, str)> {
+    let (y, m, d): (i64, i64, i64) = civil_from_days(parse_iso_days(to))
+    let out: Vec<(str, str)> = []
+    out.push(("1 week", iso_of_days(parse_iso_days(to) - 7)))
+    out.push(("1 month", months_back(y, m, d, 1)))
+    out.push(("3 months", months_back(y, m, d, 3)))
+    out.push(("6 months", months_back(y, m, d, 6)))
+    out.push(("year to date", iso_of_days(days_from_civil(y - 1, 12, 31))))
+    out.push(("1 year", months_back(y, m, d, 12)))
+    out
+}
+
+/// A number to a fixed count of decimals, as JS `toFixed` prints figures in notes.
+pub fn fixed(value: f64, digits: u64) -> str {
+    let scale: f64 = 10.0f64.pow(digits.to_f64())
+    let negative: bool = value < 0.0
+    let scaled: f64 = (value.abs() * scale + 0.5).floor()
+    let whole_scaled: u64 = scaled.to_u64()
+    let factor: u64 = 1
+    for _ in 0..digits { factor *= 10u64 }
+    let int_part: u64 = whole_scaled / factor
+    let frac_part: u64 = whole_scaled % factor
+    let out: str = ""
+    if negative { out.push("-") }
+    out.push_u64(int_part)
+    if digits > 0 {
+        out.push(".")
+        let digits_str: str = ""
+        digits_str.push_u64(frac_part)
+        for _ in digits_str.len()..digits {
+            out.push("0")
+        }
+        out.push(digits_str)
+    }
+    out
+}
+
+test "civil round trip" {
+    let z: i64 = days_from_civil(2024, 3, 1)
+    let (y, m, d): (i64, i64, i64) = civil_from_days(z)
+    assert y == 2024 && m == 3 && d == 1
+    assert days_between("2024-01-01", "2024-01-31") == 30
+    assert iso_of_days(days_from_civil(2023, 12, 31)) == "2023-12-31"
+}
+
+test "window starts match JS Date.UTC" {
+    let ws = window_starts("2024-03-31")
+    assert ws.len() == 6
+    assert ws[0].1 == "2024-03-24"
+    assert ws[1].1 == "2024-02-29"
+    assert ws[4].1 == "2023-12-31"
+    assert ws[5].1 == "2023-03-31"
+}
+
+test "fixed formats decimals" {
+    assert fixed(-0.4567, 1) == "-0.5"
+    assert fixed(12.3, 2) == "12.30"
+    assert fixed(0.0, 0) == "0"
+}

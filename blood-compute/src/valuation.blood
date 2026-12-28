@@ -1,0 +1,252 @@
+/// A discounted cash flow valuation and the cost of capital it discounts at.
+/// Ported from src/compute/valuation.ts.
+namespace ta.compute
+
+@derive(std.Json)
+pub struct WaccInputs {
+    pub risk_free_pct: f64
+    pub beta: f64
+    pub equity_risk_premium_pct: f64
+    pub cost_of_debt_pct: f64
+    pub tax_rate_pct: f64
+    pub equity_value: f64
+    pub debt_value: f64
+}
+
+@derive(std.Json)
+pub struct Wacc {
+    pub cost_of_equity_pct: f64
+    pub after_tax_cost_of_debt_pct: f64
+    pub equity_weight: f64
+    pub debt_weight: f64
+    pub wacc_pct: f64
+}
+
+/// CAPM cost of equity and the weighted cost of capital.
+pub fn wacc_of(inputs: WaccInputs) -> Wacc fails { Error } {
+    let equity: f64 = inputs.equity_value
+    let debt: f64 = inputs.debt_value
+    if !(equity > 0.0) || debt < 0.0 {
+        fail Error { message: "the equity value must be positive and the debt value not negative" }
+    }
+    let cost_of_equity: f64 = inputs.risk_free_pct + inputs.beta * inputs.equity_risk_premium_pct
+    let after_tax: f64 = inputs.cost_of_debt_pct * (1.0 - inputs.tax_rate_pct / 100.0)
+    let equity_weight: f64 = equity / (equity + debt)
+    Wacc {
+        cost_of_equity_pct: round(cost_of_equity, 2),
+        after_tax_cost_of_debt_pct: round(after_tax, 2),
+        equity_weight: round(equity_weight, 4),
+        debt_weight: round(1.0 - equity_weight, 4),
+        wacc_pct: round(equity_weight * cost_of_equity + (1.0 - equity_weight) * after_tax, 4),
+    }
+}
+
+@derive(std.Json)
+pub struct Stage {
+    pub years: u64,
+    pub growth_pct: f64
+}
+
+@derive(std.Json)
+pub struct Grid {
+    pub discount_pcts: Vec<f64>,
+    pub growth_pcts: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct DcfInputs {
+    pub flows: Option<Vec<f64>> = .None
+    pub base: Option<f64> = .None
+    pub stages: Option<Vec<Stage>> = .None
+    pub terminal_growth_pct: f64
+    pub discount_pct: f64
+    pub net_debt: f64
+    pub shares: Option<f64> = .None
+    pub market_cap: Option<f64> = .None
+    pub mid_year: bool = false
+    pub grid: Option<Grid> = .None
+}
+
+@derive(std.Json)
+pub struct FlowRow {
+    pub year: u64
+    pub flow: f64
+    pub discount_factor: f64
+    pub present_value: f64
+}
+
+@derive(std.Json)
+pub struct GridOut {
+    pub discount_pcts: Vec<f64>,
+    pub growth_pcts: Vec<f64>,
+    pub equity_values: Vec<Vec<Option<f64>>>
+}
+
+@derive(std.Json)
+pub struct Dcf {
+    pub flows: Vec<FlowRow>
+    pub present_value_of_flows: f64
+    pub terminal_value: f64
+    pub present_value_of_terminal: f64
+    pub enterprise_value: f64
+    pub terminal_share_pct: f64
+    pub equity_value: f64
+    pub per_share: Option<f64>
+    pub vs_market_cap_pct: Option<f64>
+    pub grid: Option<GridOut>
+    pub notes: Vec<str>
+}
+
+/// The terminal value's share of the enterprise value above which the result rests mostly on it.
+priv const TERMINAL_HEAVY: f64 = 75.0
+
+priv struct ExactRow {
+    year: u64
+    flow: f64
+    discount_factor: f64
+    present_value: f64
+    exact: f64
+}
+
+priv struct Core {
+    flows: Vec<ExactRow>
+    present_value_of_flows: f64
+    terminal_value: f64
+    present_value_of_terminal: f64
+    enterprise_value: f64
+    equity_value: f64
+}
+
+priv fn rates(discount: f64, growth: f64) -> Option<str> {
+    if discount < 1.0 {
+        return .Some("a discount rate of $discount% is below 1%: rates are in percent (9 is 9%)")
+    }
+    if growth >= discount {
+        return .Some("the terminal growth rate ($growth%) must be below the discount rate ($discount%)")
+    }
+    .None
+}
+
+priv fn projected(inputs: DcfInputs) -> Vec<f64> fails { Error } {
+    if inputs.flows is .Some(flows) && flows.len() > 0 { return flows.clone() }
+    if inputs.base is .None || inputs.stages is .None {
+        fail Error { message: "give the flows, or a base flow and growth stages" }
+    }
+    let base: f64 = inputs.base ?? 0.0
+    let stages: Vec<Stage> = inputs.stages ?? []
+    if stages.len() == 0 {
+        fail Error { message: "give the flows, or a base flow and growth stages" }
+    }
+    if base <= 0.0 {
+        fail Error { message: "a base flow at or below zero cannot be grown; give the flows of each year instead" }
+    }
+    let out: Vec<f64> = []
+    let flow: f64 = base
+    for stage in stages {
+        for _ in 0..stage.years {
+            flow *= 1.0 + stage.growth_pct / 100.0
+            out.push(flow)
+        }
+    }
+    out
+}
+
+priv fn core_value(flows: [f64], discount: f64, growth: f64, net_debt: f64, mid_year: bool) -> Core {
+    let r: f64 = discount / 100.0
+    let g: f64 = growth / 100.0
+    let discounted: Vec<ExactRow> = []
+    for i in 0..flows.len() {
+        let exponent: f64 = (i + 1).to_f64() - (if mid_year { 0.5 } else { 0.0 })
+        let factor: f64 = 1.0 / (1.0 + r).pow(exponent)
+        discounted.push(ExactRow {
+            year: i + 1,
+            flow: round(flows[i], 0),
+            discount_factor: round(factor, 6),
+            present_value: round(flows[i] * factor, 0),
+            exact: flows[i] * factor,
+        })
+    }
+    let present_flows: f64 = 0.0
+    for row in discounted { present_flows += row.exact }
+    let last: f64 = if flows.len() > 0 { flows[flows.len() - 1] } else { 0.0 }
+    let terminal: f64 = (last * (1.0 + g)) / (r - g)
+    let present_terminal: f64 = terminal / (1.0 + r).pow(flows.len().to_f64())
+    let enterprise: f64 = present_flows + present_terminal
+    Core {
+        flows: discounted,
+        present_value_of_flows: present_flows,
+        terminal_value: terminal,
+        present_value_of_terminal: present_terminal,
+        enterprise_value: enterprise,
+        equity_value: enterprise - net_debt,
+    }
+}
+
+/// A discounted cash flow valuation.
+pub fn dcf_of(inputs: DcfInputs) -> Dcf fails { Error } {
+    let flows: Vec<f64> = projected(inputs)?
+    if rates(inputs.discount_pct, inputs.terminal_growth_pct) is .Some(message) {
+        fail Error { message }
+    }
+    let core: Core = core_value(flows.clone(), inputs.discount_pct, inputs.terminal_growth_pct, inputs.net_debt, inputs.mid_year)
+    let notes: Vec<str> = []
+    let terminal_share: f64 = (core.present_value_of_terminal / core.enterprise_value) * 100.0
+    if terminal_share > TERMINAL_HEAVY {
+        let pct_text: str = fixed(terminal_share, 0)
+        notes.push("the terminal value is $pct_text% of the enterprise value: the result rests mostly on the terminal growth and discount rates")
+    }
+    if core.equity_value <= 0.0 {
+        notes.push("the enterprise value does not cover the net debt: the equity value is not positive")
+    }
+    let grid: Option<GridOut> = if inputs.grid is .Some(grid_in) {
+        let rows: Vec<Vec<Option<f64>>> = []
+        for d in grid_in.discount_pcts {
+            let row: Vec<Option<f64>> = []
+            for growth in grid_in.growth_pcts {
+                if rates(d, growth) is .Some(_) {
+                    row.push(.None)
+                } else {
+                    let value_row: Core = core_value(flows.clone(), d, growth, inputs.net_debt, inputs.mid_year)
+                    row.push(.Some(round(value_row.equity_value, 0)))
+                }
+            }
+            rows.push(row)
+        }
+        .Some(GridOut {
+            discount_pcts: grid_in.discount_pcts.clone(),
+            growth_pcts: grid_in.growth_pcts.clone(),
+            equity_values: rows,
+        })
+    } else {
+        .None
+    }
+    let flow_rows: Vec<FlowRow> = []
+    for row in core.flows {
+        flow_rows.push(FlowRow { year: row.year, flow: row.flow, discount_factor: row.discount_factor, present_value: row.present_value })
+    }
+    let shares: Option<f64> = inputs.shares
+    let per_share: Option<f64> = if shares is .Some(s) && s > 0.0 {
+        .Some(round(core.equity_value / s, 2))
+    } else {
+        .None
+    }
+    let market_cap: Option<f64> = inputs.market_cap
+    let vs_market_cap: Option<f64> = if market_cap is .Some(mc) && mc > 0.0 {
+        .Some(round((core.equity_value / mc - 1.0) * 100.0, 1))
+    } else {
+        .None
+    }
+    Dcf {
+        flows: flow_rows,
+        present_value_of_flows: round(core.present_value_of_flows, 0),
+        terminal_value: round(core.terminal_value, 0),
+        present_value_of_terminal: round(core.present_value_of_terminal, 0),
+        enterprise_value: round(core.enterprise_value, 0),
+        terminal_share_pct: round(terminal_share, 1),
+        equity_value: round(core.equity_value, 0),
+        per_share,
+        vs_market_cap_pct: vs_market_cap,
+        grid,
+        notes,
+    }
+}

@@ -5,11 +5,11 @@
  * whole: each indicator's values for every session, and what they did over a window.
  */
 import { z } from "zod";
+import { indicatorsOf } from "../compute/backend.js";
 import {
   type Facts,
   INDICATOR_NAMES,
   type Indicator,
-  indicatorsOf,
   type Line,
   PERIODS,
   type Values,
@@ -106,7 +106,7 @@ export function indicatorsTool() {
         throw new ToolRefusalError(`from ${from} is after the last session, ${to}`);
       }
       const start = from ? dates.findIndex((date) => date >= from) : 0;
-      const { columns, results } = indicatorsOf(
+      const { columns, results } = await indicatorsOf(
         {
           dates,
           highs: kept.map((i) => bars.highs[i] ?? null),

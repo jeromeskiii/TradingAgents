@@ -1,0 +1,99 @@
+/// Pearson correlation between series: of their simple returns or their levels.
+/// Ported from src/compute/correlation.ts.
+namespace ta.compute
+
+@derive(std.Json)
+pub struct Correlation {
+    pub of: str
+    pub observations: u64
+    @std.Json(omit_empty: true)
+    pub from: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub to: Option<str> = .None
+    pub labels: Vec<str>
+    pub matrix: Vec<Vec<Option<f64>>>
+}
+
+priv fn pearson(xs: [f64], ys: [f64]) -> Option<f64> {
+    let mx: f64 = mean(xs)
+    let my: f64 = mean(ys)
+    let cov: f64 = 0.0
+    let vx: f64 = 0.0
+    let vy: f64 = 0.0
+    for i in 0..xs.len() {
+        let dx: f64 = xs[i] - mx
+        let dy: f64 = ys[i] - my
+        cov += dx * dy
+        vx += dx * dx
+        vy += dy * dy
+    }
+    if vx == 0.0 || vy == 0.0 { return .None }
+    let r: f64 = cov / (vx * vy).sqrt()
+    .Some(std.num.max(-1.0, std.num.min(1.0, r)))
+}
+
+/// Correlate the series' returns (`of_returns`) or levels on their shared dates.
+pub fn correlate(series: [Series], of_returns: bool) -> Correlation fails { Error } {
+    let of: str = if of_returns { "returns" } else { "levels" }
+    let aligned: Aligned = align(series)?
+    let columns: Vec<Vec<f64>> = aligned.columns
+    let observations: u64 = if columns.len() > 0 { columns[0].len() } else { 0 }
+    let points: u64 = if of_returns {
+        if observations > 0 { observations - 1 } else { 0 }
+    } else {
+        observations
+    }
+    if points < 3 {
+        let who: str = if series.len() == 2 {
+            "${series[0].label} and ${series[1].label}"
+        } else {
+            "the series".clone()
+        }
+        let unit: str = if aligned.dates is .Some(_) { "dates" } else { "values" }
+        let shared: str = if of_returns {
+            "$observations $unit, so $points returns"
+        } else {
+            "$observations $unit"
+        }
+        fail Error { message: "$who share $shared; a correlation needs at least 3" }
+    }
+    if of_returns {
+        for i in 0..series.len() {
+            for value in columns[i] {
+                if value <= 0.0 {
+                    fail Error { message: "${series[i].label} has a value at or below zero, so its returns are not defined; correlate its levels instead" }
+                }
+            }
+        }
+    }
+    let prepared: Vec<Vec<f64>> = []
+    for i in 0..columns.len() {
+        if of_returns {
+            prepared.push(simple_returns(columns[i]))
+        } else {
+            prepared.push(columns[i].clone())
+        }
+    }
+    let labels: Vec<str> = []
+    for one in series { labels.push(one.label.clone()) }
+    let matrix: Vec<Vec<Option<f64>>> = []
+    for i in 0..prepared.len() {
+        let row: Vec<Option<f64>> = []
+        for j in 0..prepared.len() {
+            row.push(pearson(prepared[i], prepared[j]))
+        }
+        matrix.push(row)
+    }
+    let dates: Option<Vec<str>> = aligned.dates
+    let from: Option<str> = if dates is .Some(d) {
+        if d.len() > 0 { .Some(d[0].clone()) } else { .None }
+    } else {
+        .None
+    }
+    let to: Option<str> = if dates is .Some(d) {
+        if d.len() > 0 { .Some(d[d.len() - 1].clone()) } else { .None }
+    } else {
+        .None
+    }
+    Correlation { of: of.clone(), observations, from, to, labels, matrix }
+}

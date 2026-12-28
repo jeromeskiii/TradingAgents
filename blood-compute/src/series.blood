@@ -1,0 +1,162 @@
+/// Series alignment and simple return helpers, ported from src/compute/series.ts.
+namespace ta.compute
+
+/// The reason a compute call has no answer.
+@derive(std.Show)
+pub struct Error {
+    pub message: str
+}
+
+/// A labelled series of values, optionally dated.
+@derive(std.Json)
+pub struct Series {
+    pub label: str
+    pub dates: Option<Vec<str>> = .None
+    pub values: Vec<Option<f64>>
+}
+
+/// Values put side by side (a column per series) with their shared dates when dated.
+pub struct Aligned {
+    pub columns: Vec<Vec<f64>>
+    pub dates: Option<Vec<str>>
+}
+
+/// `value` to `digits` decimals, as figures are reported.
+pub fn round(value: f64, digits: u64) -> f64 {
+    let scale: f64 = 10.0f64.pow(digits.to_f64())
+    let scaled: f64 = value * scale
+    let rounded: f64 = if scaled >= 0.0 {
+        (scaled + 0.5).floor()
+    } else {
+        -((-scaled + 0.5).floor())
+    }
+    rounded / scale
+}
+
+/// Simple returns between neighbouring values, one fewer than the values.
+pub fn simple_returns(values: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if values.len() < 2 { return out }
+    for i in 1..values.len() {
+        out.push(values[i] / values[i - 1] - 1.0)
+    }
+    out
+}
+
+/// Series on the dates every series has when each is dated, else position by position.
+pub fn align(series: [Series]) -> Aligned fails { Error } {
+    for one in series {
+        if one.dates is .Some(dates) {
+            if dates.len() != one.values.len() {
+                fail Error { message: "${one.label} has ${dates.len()} dates and ${one.values.len()} values; give one date per value" }
+            }
+        }
+    }
+    let undated: bool = false
+    for one in series {
+        if one.dates is .None { undated = true }
+    }
+    if undated {
+        for one in series {
+            if one.dates is .Some(_) {
+                fail Error { message: "give dates for every series or for none: ${one.label} has dates" }
+            }
+        }
+        return by_position(series)?
+    }
+    by_date(series)?
+}
+
+priv fn by_date(series: [Series]) -> Aligned fails { Error } {
+    // Map date -> value for each series, insertion order kept.
+    let maps: Vec<Map<str, f64>> = []
+    for one in series {
+        let map: Map<str, f64> = Map.new()
+        let dates: Vec<str> = one.dates ?? []
+        for i in 0..one.values.len() {
+            if one.values[i] is .Some(value) {
+                if value.is_finite() {
+                    map.insert(dates[i].clone(), value)
+                }
+            }
+        }
+        maps.push(map)
+    }
+    let dates: Vec<str> = []
+    if maps.len() > 0 {
+        let first: Map<str, f64> = maps[0]
+        for date in first.keys_view() {
+            let shared: bool = true
+            for j in 1..maps.len() {
+                if !maps[j].contains(date) { shared = false }
+            }
+            if shared { dates.push(date.clone()) }
+        }
+    }
+    dates.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let columns: Vec<Vec<f64>> = []
+    for i in 0..maps.len() {
+        let column: Vec<f64> = []
+        for date in dates {
+            column.push(maps[i].get(date) ?? 0.0)
+        }
+        columns.push(column)
+    }
+    Aligned { columns, dates: .Some(dates) }
+}
+
+priv fn by_position(series: [Series]) -> Aligned fails { Error } {
+    let first_len: u64 = if series.len() > 0 { series[0].values.len() } else { 0 }
+    for one in series {
+        if one.values.len() != first_len {
+            let counts: Vec<str> = []
+            for s in series {
+                counts.push("${s.label} has ${s.values.len()}")
+            }
+            let joined: str = std.text.join(counts, ", ")
+            fail Error { message: "series without dates must have as many values each: $joined" }
+        }
+    }
+    for one in series {
+        for i in 0..one.values.len() {
+            if one.values[i] is .None {
+                fail Error { message: "${one.label} has missing values; give dates so they can be left out" }
+            }
+        }
+        // non-finite too
+    }
+    let columns: Vec<Vec<f64>> = []
+    for one in series {
+        let column: Vec<f64> = []
+        for i in 0..one.values.len() {
+            let v: f64 = one.values[i] ?? 0.0
+            if !v.is_finite() {
+                fail Error { message: "${one.label} has missing values; give dates so they can be left out" }
+            }
+            column.push(v)
+        }
+        columns.push(column)
+    }
+    Aligned { columns, dates: .None }
+}
+
+test "round basics" {
+    assert round(1.2345, 2) == 1.23
+    assert round(-1.235, 2) == -1.24
+}
+
+test "simple returns" {
+    let r = simple_returns([100.0, 110.0, 99.0])
+    assert r.len() == 2
+    assert r[0] > 0.0999 && r[0] < 0.1001
+}
+
+test "align by date keeps shared dates in order" {
+    let a = Series { label: "a", dates: .Some(["2024-01-02", "2024-01-03"]), values: [.Some(1.0), .Some(2.0)] }
+    let b = Series { label: "b", dates: .Some(["2024-01-03", "2024-01-04"]), values: [.Some(10.0), .Some(20.0)] }
+    let aligned = align([a, b])?
+    assert aligned.columns.len() == 2
+    assert aligned.columns[0].len() == 1
+    assert aligned.columns[0][0] == 2.0
+    assert aligned.columns[1][0] == 10.0
+}

@@ -5,8 +5,9 @@
  * or figures given directly, and its multiples against named peers.
  */
 import { z } from "zod";
+import { dcfOf, waccOf } from "../compute/backend.js";
 import { round } from "../compute/series.js";
-import { type Dcf, dcfOf, type Wacc, waccOf } from "../compute/valuation.js";
+import type { Dcf, Wacc } from "../compute/valuation.js";
 import { message } from "../contracts/index.js";
 import type { Profiles } from "../data/capabilities.js";
 import { PROFILE } from "./company.js";
@@ -158,7 +159,7 @@ export function dcfTool() {
         const debt = fact("total_debt") ?? 0;
         if (equity === undefined)
           throw new ToolRefusalError("a WACC needs the market cap: give the profile, or rate_pct");
-        const derived = waccOf({ ...input.discount, equity_value: equity, debt_value: debt });
+        const derived = await waccOf({ ...input.discount, equity_value: equity, debt_value: debt });
         if ("error" in derived) throw new ToolRefusalError(derived.error);
         wacc = derived;
         discount = derived.wacc_pct;
@@ -207,7 +208,7 @@ export function dcfTool() {
       }
       const marketCap = fact("market_cap");
       const g = input.terminal_growth_pct;
-      const result = dcfOf({
+      const result = await dcfOf({
         ...(input.flows ? { flows: input.flows } : {}),
         ...(base !== undefined ? { base, stages: input.stages } : {}),
         terminal_growth_pct: g,

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /** A sector's companies ranked by one statement line, or by its change from the year before. */
 import { z } from "zod";
-import { type Screen, screenOf } from "../compute/screen.js";
+import { screenOf } from "../compute/backend.js";
+import type { Screen } from "../compute/screen.js";
 import { type Clock, systemClock } from "../contracts/index.js";
 import { CALLS } from "../contracts/limits.js";
 import { type CrossSections, SECTORS } from "../data/capabilities.js";
@@ -61,7 +62,7 @@ export function screenTool(sections: CrossSections, clock: Clock = systemClock) 
         rank_by === "change"
           ? await sections.financials({ ...query, fiscalYear: fiscal_year - 1 }, { signal })
           : undefined;
-      const screen = screenOf({
+      const screen = await screenOf({
         current: current.data.rows,
         ...(prior ? { prior: prior.data.rows } : {}),
         rankBy: rank_by,

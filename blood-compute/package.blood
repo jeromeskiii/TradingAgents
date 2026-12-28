@@ -1,0 +1,7 @@
+Package {
+    name: "tradingagents.compute"
+    version: "0.1.0"
+    src: "src"
+    entry: "ta.compute.main"
+    caps: [.Env, .Stdio]
+}
