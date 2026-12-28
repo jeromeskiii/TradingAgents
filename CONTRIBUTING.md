@@ -29,7 +29,7 @@ bun blood-compute/parity.ts   # after rebuilding blood-compute/bin/ta-compute
 
 Resolve conflicts, open a pull request and merge it. Never rebase `main` and never push `main` directly.
 When upstream changes `src/compute/*`, port the same change to `blood-compute/src/*.blood`, rebuild the
-native binary (`cd blood-compute && blood build`), and add a parity case so the two engines stay equal.
+native binary (`cd blood-compute && blood build -o bin/ta-compute`), and add a parity case so the two engines stay equal.
 
 ## Security
 
