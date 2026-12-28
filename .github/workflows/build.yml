@@ -38,3 +38,19 @@ jobs:
       - run: npm run compile
       - name: The executable runs as released
         run: sh scripts/smoke.sh dist-bin/tradingagents "$RUNNER_TEMP/smoke"
+      # The native compute engine, built with the released Blood compiler, matches the TypeScript one.
+      - name: Install the Blood compiler
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/blood"
+          mkdir -p "$dir"
+          url="https://anoma.ly/release/blood/files/0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84/blood-0.0.25-linux-x86_64.tar.gz"
+          curl -fsSL "$url" -o "$dir/blood.tar.gz"
+          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  $dir/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/blood.tar.gz" -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Build the Blood compute engine
+        working-directory: blood-compute
+        run: blood build -o bin/ta-compute
+      - name: The Blood compute engine matches TypeScript
+        run: ./node_modules/.bin/bun blood-compute/parity.ts
