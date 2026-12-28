@@ -14,7 +14,18 @@ pub struct Correlation {
     pub matrix: Vec<Vec<Option<f64>>>
 }
 
+/// Whether every value is the same one: told from the values, as their mean can round away from them.
+priv fn flat(values: [f64]) -> bool {
+    if values.len() == 0 { return true }
+    let first: f64 = values[0]
+    for value in values {
+        if value != first { return false }
+    }
+    true
+}
+
 priv fn pearson(xs: [f64], ys: [f64]) -> Option<f64> {
+    if flat(xs) || flat(ys) { return .None }
     let mx: f64 = mean(xs)
     let my: f64 = mean(ys)
     let cov: f64 = 0.0
@@ -27,7 +38,6 @@ priv fn pearson(xs: [f64], ys: [f64]) -> Option<f64> {
         vx += dx * dx
         vy += dy * dy
     }
-    if vx == 0.0 || vy == 0.0 { return .None }
     let r: f64 = cov / (vx * vy).sqrt()
     .Some(std.num.max(-1.0, std.num.min(1.0, r)))
 }

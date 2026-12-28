@@ -110,6 +110,23 @@ await check("3. correlate", () => {
     of_returns: true,
   });
   approxEqual(ts, bl, "correlate", 1e-4);
+  // A series that does not change has no correlation.
+  const flatSeries = { label: "FLAT", dates, values: dates.map(() => 100) };
+  const tsFlat = correlate(
+    [
+      { label: "AAA", dates, values: aCloses },
+      { label: "FLAT", dates, values: flatSeries.values },
+    ],
+    "returns",
+  );
+  const blFlat = callBlood("correlate", {
+    series: [
+      { label: "AAA", dates, values: aCloses },
+      { label: "FLAT", dates, values: flatSeries.values },
+    ],
+    of_returns: true,
+  });
+  approxEqual(tsFlat, blFlat, "correlate.flat", 1e-4);
 });
 
 await check("4. portfolio", () => {
@@ -250,6 +267,31 @@ await check("9. optimize (min_variance, max_sharpe, risk_parity)", async () => {
       frontierPoints: 5,
     });
     approxEqual(ts, bl, `optimize.${method}`, 1e-5);
+  }
+  // Near-identical holdings: weights add up to 100% and stay within the cap.
+  const nearA = aCloses.map((v, i) => Number((v * (1 + i * 1e-8)).toFixed(6)));
+  const sN = { label: "AAA2", dates, values: nearA, perYear: 252 };
+  const tsNear = await optimizeOf([sA, sN, sM], {
+    method: "max_sharpe",
+    maxWeight: 0.6,
+    riskFreePct: 2.0,
+    frontierPoints: 5,
+  });
+  const blNear = callBlood<typeof tsNear>("optimize", {
+    series: [sA, sN, sM],
+    method: "max_sharpe",
+    maxWeight: 0.6,
+    riskFreePct: 2.0,
+    frontierPoints: 5,
+  });
+  approxEqual(tsNear, blNear, "optimize.near_identical", 1e-5);
+  for (const r of [tsNear, blNear]) {
+    if ("error" in r) throw new Error(`optimize failed: ${r.error}`);
+    const total = r.portfolio.weights.reduce((sum, w) => sum + w.weight, 0);
+    assert.ok(Math.abs(total - 1) < 1e-6, `weights sum to ${total}, not 1`);
+    for (const w of r.portfolio.weights) {
+      assert.ok(w.weight <= 0.6 + 1e-9, `${w.label} exceeds the cap: ${w.weight}`);
+    }
   }
 });
 
