@@ -154,3 +154,14 @@ Apache-2.0. See [LICENSE](LICENSE).
 Run `npm run ci:install` to install the project dependencies and its pinned Bun version.
 Install Poppler for the PDF content tests (`brew install poppler` on macOS or
 `sudo apt-get install poppler-utils` on Ubuntu), then run `npm test`. The suite runs offline.
+
+The [golden questions](test/eval/questions.ts) run through the TradingAgents engine with a
+scripted model transport in `npm test`. They check numeric tolerances and require every
+graded claim to cite evidence from the expected tool and source. The AAPL inputs are
+synthetic and fixed so the expected answers do not change with the market.
+
+To grade a real model with the same questions, configure the GitHub Actions secret
+`TA_EVAL_OPENAI_KEY` and enable **Run golden questions against OpenAI using fixed data**
+when dispatching the Build workflow. Set the optional repository variable `TA_EVAL_MODEL`
+to select the model (default `gpt-4o-mini`). The live run sends the golden questions
+and synthetic tool data to OpenAI and uses the configured account's quota.

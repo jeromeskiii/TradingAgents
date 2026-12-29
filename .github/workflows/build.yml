@@ -8,6 +8,11 @@ on:
   push:
     branches: ["**"]
   workflow_dispatch:
+    inputs:
+      live_agent_eval:
+        description: Run golden questions against OpenAI using fixed data
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -38,6 +43,13 @@ jobs:
       - name: Install Poppler for PDF assertions
         run: sudo apt-get update && sudo apt-get install -y poppler-utils
       - run: npm test
+      - name: Evaluate a live model on golden questions
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.live_agent_eval }}
+        env:
+          TA_EVAL_LIVE: "1"
+          TA_EVAL_OPENAI_KEY: ${{ secrets.TA_EVAL_OPENAI_KEY }}
+          TA_EVAL_MODEL: ${{ vars.TA_EVAL_MODEL || 'gpt-4o-mini' }}
+        run: ./node_modules/.bin/bun test test/eval/agent-eval.test.ts
       - run: npm run compile
       - name: The executable runs as released
         run: sh scripts/smoke.sh dist-bin/tradingagents "$RUNNER_TEMP/smoke"
