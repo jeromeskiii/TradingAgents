@@ -13,6 +13,10 @@ export const REPOSITORY_URL = "https://github.com/TauricResearch/TradingAgents";
 /** Where a newer release is looked up: the release the public repository marks latest. */
 export const RELEASE_URL = "https://api.github.com/repos/TauricResearch/TradingAgents/releases/latest";
 
+/** Maintainer-provisioned Ed25519 public key (SPKI PEM). Unprovisioned builds refuse self-update. */
+export const RELEASE_SIGNING_KEY: string | undefined =
+  "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA34RzAND9ZbMm/KPIaI0DsjfWcvUHL7WJJ64J2d2crWM=\n-----END PUBLIC KEY-----\n";
+
 /** How to install a release from scratch. */
 export const INSTALL_COMMAND = "curl -fsSL https://tauric.ai/tradingagents/install.sh | sh";
 

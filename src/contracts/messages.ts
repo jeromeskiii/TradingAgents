@@ -76,6 +76,9 @@ const catalog = {
   "update.busy": () => "Another update is running.",
   "update.lockStuck": ({ path }: { path: string }) =>
     `An update was left locked by a process that ended; remove ${path} and try again.`,
+  "update.noTrustRoot": () => "This build has no trusted release signing key; self-update is unavailable.",
+  "update.badSignature": () => "The release signature is missing or invalid; nothing was changed.",
+  "update.unsafeDirectory": () => "The install directory must be owned by you and writable only by you.",
   "update.badChecksum": () => "The download does not match its checksum; nothing was changed.",
   "update.noChecksum": ({ name }: { name: string }) =>
     `SHA256SUMS has no single checksum for ${name}; nothing was changed.`,

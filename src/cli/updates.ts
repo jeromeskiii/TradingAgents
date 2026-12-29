@@ -59,7 +59,7 @@ export function githubLatest(
 }
 
 /** A release to install: its version, and where this platform's executable and SHA256SUMS download from. */
-type Release = { version: string; executable: string; sums: string };
+type Release = { version: string; executable: string; sums: string; signature?: string };
 
 /** The release GitHub marks latest, as `releaseOf` reads it. */
 export async function latestRelease(
@@ -96,7 +96,10 @@ export function releaseOf(release: unknown, asset: string): Release | undefined 
     )?.browser_download_url as string | undefined;
   const executable = url(asset);
   const sums = url("SHA256SUMS");
-  return version && executable && sums ? { version, executable, sums } : undefined;
+  const signature = url("SHA256SUMS.sig");
+  return version && executable && sums
+    ? { version, executable, sums, ...(signature ? { signature } : {}) }
+    : undefined;
 }
 
 /** An answer's body as it comes, refused with `tooLarge` once it passes `limit` bytes. */
