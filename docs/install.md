@@ -72,7 +72,13 @@ openssl pkeyutl -sign -rawin -inkey "$SIGNING_KEY" -in "$payload" -out SHA256SUM
 rm -f "$payload"
 ```
 
-Upload the raw `SHA256SUMS.sig` to the draft beside `SHA256SUMS` before publishing.
+Upload the raw `SHA256SUMS.sig` to the draft beside `SHA256SUMS`, then run
+the **Publish verified release** workflow with the draft's tag. The workflow
+checks the signature and each platform binary against the pinned public key
+before publishing. Configure the GitHub `release` environment with required
+reviewers, and restrict who can edit releases and workflows. Repository
+administrators and anyone with release-write access can otherwise publish a
+draft outside this workflow. Do not alter the draft while verification runs.
 Keep the signed version, checksum bytes, and platform binaries together. Builds
 without a pin and releases without a valid signature fail closed. This signature
 check applies to self-update. The standalone install script and npm publishing
