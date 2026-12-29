@@ -2,19 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * `tradingagents update`: replace this executable with the latest release, as the installer would. The
- * release is the one GitHub marks latest, as for the update check and the installer; the download is checked
- * against the release's SHA256SUMS (exactly one line for the file), written beside the executable, started
- * once (`--version` must say the new version), then renamed over it, so the old file is replaced whole or
+ * release is the one GitHub marks latest. The pinned signing key authenticates its version and SHA256SUMS.
+ * The download is checked against that manifest in a private staging directory, started once to check its
+ * version, and renamed over the old executable, so the old file is replaced whole or
  * not at all. A lock keeps two updates from racing. A copy it cannot or should not replace (one that is
  * not an installed release, one a package manager owns, one in a folder the user cannot write) is left
  * alone, with what to do instead.
  */
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, verify } from "node:crypto";
 import { accessSync, constants, promises as fs, realpathSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 import semver from "semver";
+import { ENV } from "../config/env.js";
 import { INSTALL_COMMAND, Lock, NPM_PLATFORM_PREFIX, NPM_UPDATE_COMMAND } from "../config/index.js";
+import { RELEASE_SIGNING_KEY } from "../config/release.js";
 import { APP_NAME, errorText, message } from "../contracts/index.js";
 import { REQUEST_MS, UPDATES } from "../contracts/limits.js";
 import { capped, latestRelease } from "./updates.js";
@@ -34,6 +36,8 @@ export type UpdateDeps = {
   current: string;
   /** Where the latest release is read and this platform's file in it; undefined when there is none. */
   lookup: { url: string; asset: string } | undefined;
+  /** A test or embedding caller may supply its own trusted public key; the CLI uses the compiled pin. */
+  trustedKey?: string;
   fetch?: typeof globalThis.fetch;
   /** Starts a file with arguments and gives what it printed; `signal` stops it. */
   run?: (file: string, args: string[], signal: AbortSignal) => Promise<string>;
@@ -108,19 +112,24 @@ export async function selfUpdate(deps: UpdateDeps): Promise<UpdateResult> {
   if (MANAGED.some((part) => target.includes(part))) return refused(message("update.managed"));
   const dir = dirname(target);
   try {
+    const stat = await fs.stat(dir);
+    if (stat.uid !== process.getuid?.() || stat.mode & 0o022) {
+      return refused(message("update.unsafeDirectory"));
+    }
     await fs.access(dir, constants.W_OK);
   } catch {
     return refused(message("update.unwritable", { dir, install: INSTALL_COMMAND }));
   }
   if (!deps.lookup) return refused(message("update.none"));
+  const trust = trustedReleaseKey(deps.trustedKey ?? RELEASE_SIGNING_KEY);
+  if (!trust) return refused(message("update.noTrustRoot"));
 
   // Beside the executable, so every update of this file takes the same lock, whatever its home directory.
   const lock = await Lock.acquire(join(dir, `.${APP_NAME}.lock`));
   if (!(lock instanceof Lock)) {
     return refused(lock.stuck ? message("update.lockStuck", { path: lock.stuck }) : message("update.busy"));
   }
-  // One name, so the next update writes over what a session killed while downloading left behind.
-  const partial = join(dir, `.${APP_NAME}.partial`);
+  let staging: string | undefined;
   try {
     const fetchImpl = deps.fetch ?? fetch;
     const signal = AbortSignal.any([
@@ -132,9 +141,24 @@ export async function selfUpdate(deps: UpdateDeps): Promise<UpdateResult> {
     if (semver.valid(deps.current) && !semver.gt(newest.version, deps.current)) {
       return { kind: "current", version: deps.current };
     }
-    const sums = (await download(fetchImpl, newest.sums, UPDATES.sumsBytes, signal)).toString("utf8");
-    const expected = checksumOf(sums, deps.lookup.asset);
+    if (!newest.signature) return refused(message("update.badSignature"));
+    const signature = await download(fetchImpl, newest.signature, 64, signal);
+    const sums = await download(fetchImpl, newest.sums, UPDATES.sumsBytes, signal);
+    if (
+      signature.length !== 64 ||
+      !verify(
+        null,
+        Buffer.concat([Buffer.from(`TradingAgents self-update v${newest.version}\n`), sums]),
+        trust,
+        signature,
+      )
+    ) {
+      return refused(message("update.badSignature"));
+    }
+    const expected = checksumOf(sums.toString("utf8"), deps.lookup.asset);
     if (!expected) return refused(message("update.noChecksum", { name: deps.lookup.asset }));
+    staging = await fs.mkdtemp(join(dir, `.${APP_NAME}.update-`));
+    const partial = join(staging, APP_NAME);
     const digest = await downloadTo(fetchImpl, newest.executable, partial, signal);
     if (digest !== expected) return refused(message("update.badChecksum"));
     const run = deps.run ?? startOnce;
@@ -144,8 +168,21 @@ export async function selfUpdate(deps: UpdateDeps): Promise<UpdateResult> {
     await fs.rename(partial, target);
     return { kind: "updated", from: deps.current, to: newest.version };
   } finally {
-    await fs.rm(partial, { force: true });
-    await lock.release();
+    try {
+      if (staging) await fs.rm(staging, { recursive: true, force: true });
+    } finally {
+      await lock.release();
+    }
+  }
+}
+
+function trustedReleaseKey(pem: string | undefined) {
+  if (!pem) return undefined;
+  try {
+    const key = createPublicKey({ key: pem, format: "pem", type: "spki" });
+    return key.asymmetricKeyType === "ed25519" ? key : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -192,25 +229,41 @@ async function downloadTo(
   signal: AbortSignal,
 ): Promise<string> {
   const hash = createHash("sha256");
-  const file = await fs.open(path, "w", 0o755);
+  const file = await fs.open(path, "wx", 0o600);
   try {
     for await (const chunk of body(fetchImpl, url, UPDATES.executableBytes, signal)) {
       hash.update(chunk);
       await file.writeFile(chunk);
     }
+    await file.chmod(0o755);
+    await file.sync();
   } finally {
     await file.close();
   }
-  // Whatever the umask, the new file runs.
-  await fs.chmod(path, 0o755);
   return hash.digest("hex");
 }
 
 /** Start `file` once and give what it printed, within REQUEST_MS.updateStart. */
 function startOnce(file: string, args: string[], signal: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: REQUEST_MS.updateStart, signal }, (error, stdout) =>
-      error ? reject(error) : resolve(String(stdout)),
+    const cwd = dirname(file);
+    execFile(
+      file,
+      args,
+      {
+        cwd,
+        env: {
+          PATH: "/usr/bin:/bin",
+          LC_ALL: "C",
+          HOME: cwd,
+          TMPDIR: cwd,
+          [ENV.home]: cwd,
+          [ENV.noUpdateCheck]: "1",
+        },
+        timeout: REQUEST_MS.updateStart,
+        signal,
+      },
+      (error, stdout) => (error ? reject(error) : resolve(String(stdout))),
     );
   });
 }

@@ -48,3 +48,32 @@ tradingagents update
 It downloads the latest release, checks it against `SHA256SUMS`, makes sure it starts, and then puts it in place of the old file in one step. A copy installed by a package manager, or in a folder you cannot write, is left alone, with what to do instead.
 
 After an update, the first session shows what is new once; `/changelog` shows it again.
+
+## Signing releases for self-update
+
+The executable's built-in updater requires a pinned Ed25519 public key and a
+detached signature. Before shipping builds with self-update enabled, a release
+maintainer must provision an Ed25519 key outside the release channel and commit
+its SPKI PEM public key in `src/config/release.ts` as `RELEASE_SIGNING_KEY`.
+Distribute the first pinned build through a trusted channel. Keep the signing
+private key outside the repository and GitHub release workflow.
+
+Once the final platform binaries and `SHA256SUMS` are ready, review the version
+and verify the checksums against the independently trusted build outputs. With
+OpenSSL supporting Ed25519, sign the version line and exact checksum file bytes
+from a trusted signing machine:
+
+```sh
+# Run from the release asset directory with TAG set to the version tag (e.g. v1.2.3).
+# SIGNING_KEY points to the private key on the signing machine.
+payload=$(mktemp)
+{ printf 'TradingAgents self-update %s\n' "$TAG"; cat SHA256SUMS; } > "$payload"
+openssl pkeyutl -sign -rawin -inkey "$SIGNING_KEY" -in "$payload" -out SHA256SUMS.sig
+rm -f "$payload"
+```
+
+Upload the raw `SHA256SUMS.sig` to the draft beside `SHA256SUMS` before publishing.
+Keep the signed version, checksum bytes, and platform binaries together. Builds
+without a pin and releases without a valid signature fail closed. This signature
+check applies to self-update. The standalone install script and npm publishing
+keep their existing verification paths.
