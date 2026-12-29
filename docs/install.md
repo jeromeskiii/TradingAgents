@@ -75,7 +75,8 @@ rm -f "$payload"
 Upload the raw `SHA256SUMS.sig` to the draft beside `SHA256SUMS`, then run
 the **Publish verified release** workflow with the draft's tag. The workflow
 checks the signature and each platform binary against the pinned public key
-before publishing. Configure the GitHub `release` environment with required
+before publishing. The workflow defaults to verification only. Select the publish option
+only when the release is ready to go public. Configure the GitHub `release` environment with required
 reviewers, and restrict who can edit releases and workflows. Repository
 administrators and anyone with release-write access can otherwise publish a
 draft outside this workflow. Do not alter the draft while verification runs.

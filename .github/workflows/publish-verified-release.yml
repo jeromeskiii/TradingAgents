@@ -8,6 +8,11 @@ on:
         description: Draft release tag
         required: true
         type: string
+      publish:
+        description: Publish after successful verification
+        required: true
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -36,6 +41,7 @@ jobs:
           gh release download "$TAG" --dir "$RUNNER_TEMP/release"
           ./node_modules/.bin/bun scripts/verify-release.ts "$RUNNER_TEMP/release" "$TAG"
       - name: Publish verified draft
+        if: ${{ inputs.publish }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
