@@ -148,3 +148,9 @@ To report an issue or open a pull request, see [CONTRIBUTING.md](CONTRIBUTING.md
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+## Running tests
+
+Run `npm run ci:install` to install the project dependencies and its pinned Bun version.
+Install Poppler for the PDF content tests (`brew install poppler` on macOS or
+`sudo apt-get install poppler-utils` on Ubuntu), then run `npm test`. The suite runs offline.
